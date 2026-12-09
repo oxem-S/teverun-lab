@@ -43,8 +43,8 @@ function fixture(name = 'Unnamed UART', gapName?: string) {
     connect: vi.fn(async () => { server.connected = true; return server; }),
     disconnect: vi.fn(() => { server.connected = false; device.dispatchEvent(new Event('gattserverdisconnected')); }),
     getPrimaryServices: vi.fn(async () => [service]),
-    getPrimaryService: vi.fn(async () => {
-      if (!gapName) throw new Error('Optional GAP unavailable');
+    getPrimaryService: vi.fn(async (uuid: BluetoothServiceUUID): Promise<unknown> => {
+      if (uuid !== 'generic_access' || !gapName) throw new DOMException('Service not found', 'NotFoundError');
       return { getCharacteristic: async () => ({
         readValue: async () => new DataView(new TextEncoder().encode(gapName).buffer),
       }) };
@@ -110,6 +110,120 @@ describe('Web Bluetooth connection and transaction boundaries', () => {
     rig.notify.emit(bytes);
     expect(rig.bluetooth.telemetry).toMatchObject({ gear: 4, displayGear: 3, gearMapping: 'ekfv-offset' });
     expect(rig.bluetooth.telemetry.profiles?.[0]).toMatchObject({ gear: 4, displayGear: 3 });
+  });
+
+  it('finds the UART directly when service enumeration fails on the second connection', async () => {
+    const rig = fixture();
+    await rig.bluetooth.connect();
+    rig.bluetooth.disconnect();
+    rig.server.getPrimaryServices.mockRejectedValue(new DOMException('No Services found in device.', 'NotFoundError'));
+    rig.server.getPrimaryService.mockImplementation(async uuid => {
+      if (uuid === rig.service.uuid) return rig.service;
+      throw new DOMException('Service not found', 'NotFoundError');
+    });
+    await rig.bluetooth.connect();
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.onDevice).toHaveBeenLastCalledWith(expect.objectContaining({ services: [rig.service.uuid] }));
+    expect(rig.service.getCharacteristics).toHaveBeenCalledTimes(2);
+    expect(rig.onError).not.toHaveBeenCalled();
+  });
+
+  it.each(['empty', 'not-found'])('waits for delayed services after an initially %s discovery', async kind => {
+    const rig = fixture();
+    if (kind === 'empty') rig.server.getPrimaryServices.mockResolvedValueOnce([]);
+    else rig.server.getPrimaryServices.mockRejectedValueOnce(new DOMException('No Services found in device.', 'NotFoundError'));
+    const connecting = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(rig.server.getPrimaryServices).toHaveBeenCalledOnce();
+    expect(rig.writes).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await connecting;
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.server.getPrimaryServices).toHaveBeenCalledTimes(2);
+    expect(rig.server.connect).toHaveBeenCalledOnce();
+  });
+
+  it('rebuilds the GATT link once if the first link never exposes services', async () => {
+    const rig = fixture();
+    rig.server.getPrimaryServices.mockImplementation(async () => rig.server.connect.mock.calls.length < 2 ? [] : [rig.service]);
+    const connecting = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(5000);
+    await connecting;
+    expect(rig.server.connect).toHaveBeenCalledTimes(2);
+    expect(rig.server.disconnect).toHaveBeenCalledOnce();
+    expect(rig.requestDevice).toHaveBeenCalledOnce();
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.writes).toHaveLength(2);
+  });
+
+  it('stops after bounded discovery attempts and explains a permanently empty service list', async () => {
+    const rig = fixture();
+    rig.server.getPrimaryServices.mockRejectedValue(new DOMException('No Services found in device.', 'NotFoundError'));
+    const connecting = rig.bluetooth.connect().catch(error => error as Error);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await connecting).toMatchObject({ message: expect.stringMatching(/Keine.*UART-Dienste.*wiederholter/i) });
+    expect(rig.server.connect).toHaveBeenCalledTimes(2);
+    expect(rig.server.getPrimaryServices).toHaveBeenCalledTimes(4);
+    expect(rig.writes).toHaveLength(0);
+    expect(rig.onDevice).not.toHaveBeenCalled();
+    expect(rig.bluetooth.connected).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('cancels service discovery during its wait without starting a new GATT connection', async () => {
+    const rig = fixture();
+    rig.server.getPrimaryServices.mockResolvedValue([]);
+    const connecting = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(100);
+    const queries = rig.server.getPrimaryService.mock.calls.length;
+    rig.bluetooth.disconnect();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await connecting;
+    expect(rig.server.getPrimaryServices).toHaveBeenCalledOnce();
+    expect(rig.server.getPrimaryService).toHaveBeenCalledTimes(queries);
+    expect(rig.server.connect).toHaveBeenCalledOnce();
+    expect(rig.writes).toHaveLength(0);
+    expect(rig.onError).not.toHaveBeenCalled();
+  });
+
+  it('ignores a stale direct service lookup after another scooter connects', async () => {
+    const old = fixture('old scooter');
+    old.server.getPrimaryServices.mockResolvedValue([]);
+    let finishLookup: ((service: unknown) => void) | undefined;
+    old.server.getPrimaryService.mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; }));
+    const connecting = old.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    old.bluetooth.disconnect();
+    const next = fixture('new scooter');
+    await old.bluetooth.connect();
+    finishLookup?.(old.service);
+    await connecting;
+    expect(old.service.getCharacteristics).not.toHaveBeenCalled();
+    expect(old.writes).toHaveLength(0);
+    expect(next.writes).toHaveLength(2);
+    expect(old.bluetooth.connected).toBe(true);
+    expect(old.onDevice).toHaveBeenCalledOnce();
+  });
+
+  it.each(['SecurityError', 'NotAllowedError'])('preserves %s instead of retrying denied service access', async name => {
+    const rig = fixture();
+    rig.server.getPrimaryServices.mockRejectedValue(new DOMException('Service access denied', name));
+    await expect(rig.bluetooth.connect()).rejects.toMatchObject({ name });
+    expect(rig.server.connect).toHaveBeenCalledOnce();
+    expect(rig.server.getPrimaryServices).toHaveBeenCalledOnce();
+    expect(rig.server.getPrimaryService).not.toHaveBeenCalled();
+    expect(rig.writes).toHaveLength(0);
+  });
+
+  it('skips a vendor service without UART characteristics and uses the complete service', async () => {
+    const rig = fixture();
+    const incomplete = { uuid: '0000ffe0-0000-1000-8000-00805f9b34fb', getCharacteristics: vi.fn(async () => [rig.write]) };
+    rig.server.getPrimaryServices.mockResolvedValue([incomplete, rig.service]);
+    await rig.bluetooth.connect();
+    expect(incomplete.getCharacteristics).toHaveBeenCalledOnce();
+    expect(rig.service.getCharacteristics).toHaveBeenCalledOnce();
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.writes).toHaveLength(2);
   });
 
   it('starts each connection to the same scooter with fresh data and detached old listeners', async () => {

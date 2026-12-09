@@ -15,9 +15,18 @@ const ISSC_SERVICE = '49535343-fe7d-4ae5-8fa9-9fafd205e455';
 const ISSC_NOTIFY = '49535343-1e4d-4bd9-ba61-23c647249616';
 const ISSC_WRITE = '49535343-aca3-481c-91ec-d85e28a60318';
 const RN_SERVICE = '0003cdd0-0000-1000-8000-00805f9b0131';
+const COMMON_UART_SERVICES = [ISSC_SERVICE, RN_SERVICE, ...[0xfff0, 0xffe0, 0xffe1, 0xff00, 0xffe5, 0xfff6, 0xffb0]
+  .map(value => `0000${value.toString(16)}-0000-1000-8000-00805f9b34fb`)];
 const SNAPSHOT_TYPES = [0x42, 0x43, 0x52, 0x53, 0x71, 0x72];
 const pause = (milliseconds: number): Promise<void> => new Promise(resolve => setTimeout(resolve, milliseconds));
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+const discoveryUnavailable = (error: unknown): boolean => error instanceof DOMException && ['NotFoundError', 'NetworkError', 'InvalidStateError'].includes(error.name);
+const supportedService = (uuid: string): boolean => /^(495353|0000ff)/i.test(uuid) || uuid.toLowerCase() === RN_SERVICE;
+type UartConnection = {
+  notify: BluetoothRemoteGATTCharacteristic;
+  write: BluetoothRemoteGATTCharacteristic;
+  services: string[];
+};
 
 /** The capture belongs to one browser-selected device and one GATT connection. */
 export class TeverunBluetooth {
@@ -66,35 +75,36 @@ export class TeverunBluetooth {
       this.device = device;
       if (!device.gatt) throw new Error('Gerät stellt keinen GATT-Server bereit');
       this.callback.onStatus('Controller wird verbunden …');
-      const server = await this.connectServer(device.gatt, session);
-      if (!server || session !== this.session) return;
-      // While connect is pending, a delayed disconnect still belongs to the old
-      // link. Start observing disconnects only once this attempt owns a link.
-      this.disconnectListener = () => {
-        // A queued disconnect from the previous link may arrive after the same
-        // BluetoothDevice has reconnected. Only tear down a genuinely lost link.
-        if (session !== this.session || device.gatt?.connected) return;
-        this.disconnect(false);
-        this.callback.onStatus('Verbindung getrennt');
-      };
-      device.addEventListener('gattserverdisconnected', this.disconnectListener);
-      if (!server.connected) throw new Error('Bluetooth-Verbindung wurde während des Aufbaus getrennt');
-      const services = await server.getPrimaryServices();
-      if (session !== this.session) return;
-      const service = services.find(item => /^(495353|0000ff)/i.test(item.uuid)) ?? services.find(item => item.uuid.toLowerCase().includes('0003cdd0'));
-      if (!service) throw new Error('Kein unterstützter Teverun-UART-Dienst gefunden');
-      const chars = await service.getCharacteristics();
-      if (session !== this.session) return;
-      let notify: BluetoothRemoteGATTCharacteristic | undefined;
-      let write: BluetoothRemoteGATTCharacteristic | undefined;
-      if (service.uuid.toLowerCase().startsWith('495353')) {
-        notify = chars.find(item => item.uuid.toLowerCase() === ISSC_NOTIFY);
-        write = chars.find(item => item.uuid.toLowerCase() === ISSC_WRITE);
-      } else {
-        notify = chars.find(item => item.properties.notify);
-        write = chars.find(item => item.properties.write) ?? chars.find(item => item.properties.writeWithoutResponse);
+      let server: BluetoothRemoteGATTServer | undefined;
+      let uart: UartConnection | undefined;
+      for (let linkAttempt = 0; linkAttempt < 2; linkAttempt++) {
+        server = await this.connectServer(device.gatt, session);
+        if (!server || session !== this.session) return;
+        // An old disconnect can still be queued while connect is pending.
+        // Observe disconnects only after this attempt actually owns a link.
+        this.disconnectListener = () => {
+          if (session !== this.session || device.gatt?.connected) return;
+          this.disconnect(false);
+          this.callback.onStatus('Verbindung getrennt');
+        };
+        device.addEventListener('gattserverdisconnected', this.disconnectListener);
+        if (!this.discoveryActive(server, session)) return;
+        uart = await this.discoverUart(server, session);
+        if (!this.discoveryActive(server, session)) return;
+        if (uart) break;
+        if (linkAttempt === 0) {
+          // Some adapters keep an empty service table for the whole connection.
+          // Rebuild once before giving up; no auth/settings have been sent yet.
+          device.removeEventListener('gattserverdisconnected', this.disconnectListener);
+          this.disconnectListener = undefined;
+          server.disconnect();
+          this.callback.onStatus('Dienste fehlen noch; Bluetooth-Verbindung wird neu aufgebaut …');
+          await pause(500);
+          if (session !== this.session) return;
+        }
       }
-      if (!notify || !write) throw new Error('Notify- oder Write-Characteristic fehlt');
+      if (!server || !uart) throw new Error('Keine Teverun-UART-Dienste trotz wiederholter Suche gefunden. Andere Scooter-Apps und Browser-Tabs trennen; gegebenenfalls Scooter aus- und einschalten.');
+      const { notify, write } = uart;
       let name = device.name ?? '';
       try {
         const gap = await server.getPrimaryService('generic_access');
@@ -119,7 +129,7 @@ export class TeverunBluetooth {
       if (session !== this.session || !server.connected) return;
       this.ready = true;
       this.identityName = name;
-      this.callback.onDevice({ name: name || 'Teverun', id: device.id, services: services.map(item => item.uuid), ...this.modelEvidence(name) });
+      this.callback.onDevice({ name: name || 'Teverun', id: device.id, services: uart.services, ...this.modelEvidence(name) });
       this.callback.onStatus('Verbunden; Protokoll-Anmeldung läuft …');
       this.receive(new Uint8Array(0)); // Process any notification delivered while subscribing.
       await this.enqueue(buildGreeting(0));
@@ -243,6 +253,75 @@ export class TeverunBluetooth {
   private failConnection(message: string): void {
     this.disconnect(false); this.fault = message;
     this.callback.onStatus(`${message}. Verbindung beendet; bitte neu verbinden.`);
+  }
+  private discoveryActive(server: BluetoothRemoteGATTServer, session: number): boolean {
+    if (session !== this.session) return false;
+    if (!server.connected) throw new Error('Bluetooth-Verbindung während der Dienstsuche getrennt');
+    return true;
+  }
+  private async discoverUart(server: BluetoothRemoteGATTServer, session: number): Promise<UartConnection | undefined> {
+    const observed = new Set<string>();
+    for (let pass = 0; pass < 2; pass++) {
+      if (!this.discoveryActive(server, session)) return;
+      this.callback.onStatus(pass === 0 ? 'Bluetooth-Dienste werden gesucht …' : 'Bluetooth-Dienste werden erneut gesucht …');
+      let services: BluetoothRemoteGATTService[] = [];
+      try { services = await server.getPrimaryServices(); }
+      catch (error) {
+        if (!this.discoveryActive(server, session)) return;
+        if (!discoveryUnavailable(error)) throw error;
+      }
+      if (!this.discoveryActive(server, session)) return;
+      services.forEach(service => observed.add(service.uuid));
+      const checked = new Set<string>();
+      const inspect = async (service: BluetoothRemoteGATTService): Promise<UartConnection | undefined> => {
+        if (!this.discoveryActive(server, session)) return;
+        if (!supportedService(service.uuid) || checked.has(service.uuid.toLowerCase())) return;
+        checked.add(service.uuid.toLowerCase());
+        let chars: BluetoothRemoteGATTCharacteristic[];
+        try { chars = await service.getCharacteristics(); }
+        catch (error) {
+          if (!this.discoveryActive(server, session)) return;
+          if (discoveryUnavailable(error)) return;
+          throw error;
+        }
+        if (!this.discoveryActive(server, session)) return;
+        const isIssc = service.uuid.toLowerCase().startsWith('495353');
+        const notify = chars.find(item => isIssc ? item.uuid.toLowerCase() === ISSC_NOTIFY : item.properties.notify);
+        const write = isIssc ? chars.find(item => item.uuid.toLowerCase() === ISSC_WRITE)
+          : chars.find(item => item.properties.write) ?? chars.find(item => item.properties.writeWithoutResponse);
+        if (notify?.properties.notify && write && (write.properties.write || write.properties.writeWithoutResponse)) {
+          return { notify, write, services: [...observed] };
+        }
+      };
+      for (const service of services) {
+        const uart = await inspect(service);
+        if (!this.discoveryActive(server, session)) return;
+        if (uart) return uart;
+      }
+      // Enumeration can fail even though an explicitly requested UUID works.
+      // Keep these GATT calls sequential and limited to declared UART services.
+      for (const uuid of COMMON_UART_SERVICES) {
+        if (!this.discoveryActive(server, session)) return;
+        if (checked.has(uuid)) continue;
+        let service: BluetoothRemoteGATTService;
+        try { service = await server.getPrimaryService(uuid); }
+        catch (error) {
+          if (!this.discoveryActive(server, session)) return;
+          if (discoveryUnavailable(error)) continue;
+          throw error;
+        }
+        if (!this.discoveryActive(server, session)) return;
+        observed.add(service.uuid);
+        const uart = await inspect(service);
+        if (!this.discoveryActive(server, session)) return;
+        if (uart) return uart;
+      }
+      if (pass === 0) {
+        this.callback.onStatus('Warte auf die Bluetooth-Diensterkennung …');
+        await pause(1500);
+        if (!this.discoveryActive(server, session)) return;
+      }
+    }
   }
   private async connectServer(gatt: BluetoothRemoteGATTServer, session: number): Promise<BluetoothRemoteGATTServer | undefined> {
     for (let attempt = 0; attempt < 3; attempt++) {
