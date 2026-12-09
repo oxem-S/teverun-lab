@@ -75,7 +75,7 @@ const nav = [
   { id: "firmware", label: "Firmware", icon: Cpu },
   { id: "sessions", label: "Aufzeichnungen", icon: Layers },
 ] as const;
-const defaults: Profile[] = Array.from({ length: 5 }, (_, i) => ({
+const defaults: Profile[] = Array.from({ length: 3 }, (_, i) => ({
   limit: (i + 1) * 20,
   regen: 2,
   frontStart: 2,
@@ -87,18 +87,19 @@ function loadDraft() {
   try {
     const value = JSON.parse(localStorage.getItem("tev-draft") || "null");
     return Array.isArray(value) &&
-      value.length === 5 &&
-      value.every((p) =>
+      (value.length === 3 || value.length === 5) &&
+      value.slice(0, 3).every((p) =>
         Object.keys(defaults[0]).every(
           (k) =>
             typeof p[k] === "number" &&
             Number.isFinite(p[k]) &&
-            p[k] >= 1 &&
+            Number.isInteger(p[k]) &&
+            p[k] >= 0 &&
             p[k] <=
               (["regen", "frontStart", "rearStart"].includes(k) ? 5 : 100),
         ),
       )
-      ? (value as Profile[])
+      ? (value.slice(0, 3) as Profile[])
       : defaults;
   } catch {
     return defaults;
@@ -292,7 +293,7 @@ export default function App() {
   const [now, setNow] = useState(Date.now());
   const uploadRef = useRef<HTMLInputElement>(null);
   const bt = useRef<TeverunBluetooth | null>(null);
-  const telemetry = useMemo(() => decodeTelemetry(frames), [frames]);
+  const telemetry = useMemo(() => decodeTelemetry(frames, device?.name), [frames, device?.name]);
   const fresh = connected && now - lastRx < 8000;
   const mode = demo
     ? "Demositzung"
@@ -500,7 +501,7 @@ export default function App() {
     }
   }
   const p = profiles[gear - 1];
-  const observedProfile = telemetry.profiles?.find(profile => profile.gear === gear);
+  const observedProfile = telemetry.profiles?.find(profile => profile.displayGear === gear);
   const validCount = frames.filter((f) => {
     try {
       return validFrame(hexToBytes(f.hex));
@@ -520,7 +521,7 @@ export default function App() {
     },
     profiles: {
       title: "Dein Setup. Dein Fahrgefühl.",
-      sub: "Fünf Fahrstufen, ein übersichtlicher Editor. Änderungen bleiben zunächst als Entwurf.",
+      sub: "Drei eKFV-Fahrstufen, ein übersichtlicher Editor. Änderungen bleiben zunächst als Entwurf.",
     },
     battery: {
       title: "Jede Zelle zählt.",
@@ -756,8 +757,8 @@ export default function App() {
                     <span>Aktive Fahrstufe</span>
                   </div>
                   <strong>
-                    {display(values.gear)}
-                    <small>/ 5</small>
+                    {display(values.displayGear)}
+                    <small>/ 3</small>
                   </strong>
                   <p>
                     {values.rearEnabled === undefined
@@ -827,7 +828,7 @@ export default function App() {
                     </span>
                     <span>
                       <strong>Fahrprofile abstimmen</strong>
-                      <small>Entwürfe für deine fünf Fahrstufen</small>
+                      <small>Entwürfe für deine drei eKFV-Fahrstufen</small>
                     </span>
                     <ArrowRight size={17} />
                   </button>
@@ -939,7 +940,7 @@ export default function App() {
                     <span>
                       {i === 0
                         ? "Sanft starten"
-                        : i === 4
+                        : i === 2
                           ? "Volles Profil"
                           : "Deine Abstimmung"}
                     </span>
@@ -957,38 +958,38 @@ export default function App() {
                       {
                         key: "limit",
                         label: "Limit · Rohwert",
-                        min: 1,
+                        min: 0,
                         max: 100,
                         note: "Die Einheit hängt von der Firmware ab; kein zugesicherter km/h-Wert.",
                       },
                       {
                         key: "regen",
                         label: "EABS / Rekuperationsstufe",
-                        min: 1,
+                        min: 0,
                         max: 5,
                       },
                       {
                         key: "frontStart",
                         label: "Anfahrstufe · vorne",
-                        min: 1,
+                        min: 0,
                         max: 5,
                       },
                       {
                         key: "rearStart",
                         label: "Anfahrstufe · hinten",
-                        min: 1,
+                        min: 0,
                         max: 5,
                       },
                       {
                         key: "frontCurrent",
-                        label: "Stromlimit · vorne (%)",
-                        min: 1,
+                        label: "Stromlimit · vorne (Rohwert)",
+                        min: 0,
                         max: 100,
                       },
                       {
                         key: "rearCurrent",
-                        label: "Stromlimit · hinten (%)",
-                        min: 1,
+                        label: "Stromlimit · hinten (Rohwert)",
+                        min: 0,
                         max: 100,
                       },
                     ] as const
@@ -1029,7 +1030,7 @@ export default function App() {
                             JSON.stringify(profiles),
                           );
                           setNotice(
-                            "Alle fünf Fahrstufen als lokaler Entwurf gespeichert.",
+                            "Alle drei eKFV-Fahrstufen als lokaler Entwurf gespeichert.",
                           );
                         } catch {
                           setNotice(
@@ -1098,7 +1099,7 @@ export default function App() {
                     }}><RefreshCw size={15} />Gerät jetzt auslesen</button>
                     <button
                       className="button dark full"
-                      disabled={!connected || demo || offline || !observedProfile || telemetry.gear !== gear}
+                      disabled={!connected || demo || offline || !observedProfile || telemetry.displayGear !== gear}
                       onClick={() => { setStationaryConfirmed(false); setConfirm(true); }}
                     >
                       <PlugZap size={16} />
@@ -1111,6 +1112,7 @@ export default function App() {
                   <Card title={`Ausgelesene Fahrstufe ${gear}`} eyebrow="BEOBACHTETE GERÄTEWERTE">
                     <dl className="data-list">
                       <dt>Profil erfasst</dt><dd>{observedProfile ? `Stufe ${gear}` : "Noch nicht erfasst"}</dd>
+                      <dt>Controllerindex</dt><dd>{display(observedProfile?.gear)}</dd>
                       <dt>Limit · Rohwert</dt><dd>{display(observedProfile?.speedLimit)}</dd>
                       <dt>EABS / vorne / hinten</dt><dd>{observedProfile ? `${observedProfile.eabsLevel} / ${observedProfile.frontStartLevel} / ${observedProfile.rearStartLevel}` : "—"}</dd>
                       <dt>Strom · vorn / hinten</dt><dd>{observedProfile ? `${observedProfile.frontCurrent} / ${observedProfile.rearCurrent}` : "—"}</dd>
@@ -1136,7 +1138,7 @@ export default function App() {
                           prev.map((item) => ({ ...item, limit: p.limit })),
                         );
                         setNotice(
-                          "Limit in alle fünf lokalen Entwürfe übernommen.",
+                          "Limit in alle drei lokalen Entwürfe übernommen.",
                         );
                       }}
                     >
@@ -1378,14 +1380,14 @@ export default function App() {
                             onClick={() => {
                               bt.current?.disconnect();
                               setConnected(false);
-                              setDemo(false);
+                              setDemo(dump.captureSource === "demo");
                               setOffline(true);
                               setDevice({
-                                name: dump.name,
+                                name: dump.deviceName ?? dump.name,
                                 id: "import",
                                 services: [],
-                                model: "Importierte Teverun-Daten",
-                                confidence: "Identität aus Datei unbestätigt",
+                                model: dump.captureSource === "demo" ? "Importierte Beispieldaten" : "Importierte Teverun-Daten",
+                                confidence: dump.captureSource === "demo" ? "Simulierte Sitzung · keine Geräteverbindung" : "Identität aus Datei unbestätigt",
                               });
                               setFrames(dump.frames);
                               setHistory([]);
@@ -1832,7 +1834,7 @@ export default function App() {
                     </dd>
                     <dt>Fahrprofile</dt>
                     <dd>
-                      Fünf lokale Entwürfe, Export und bedingte Übertragung
+                      Drei lokale eKFV-Entwürfe, Export und bedingte Übertragung
                       unterstützter Varianten
                     </dd>
                     <dt>Dumps & Firmware</dt>
@@ -1943,7 +1945,7 @@ export default function App() {
               konkreten Begründung ablehnen.
             </p>
             <pre>{JSON.stringify(p, null, 2)}</pre>
-            <label className="range-field"><span><input type="checkbox" checked={stationaryConfirmed} onChange={event => setStationaryConfirmed(event.target.checked)} disabled={writeBusy} />Ich bestätige: Der Scooter steht sicher und wird während der Übertragung nicht bewegt.</span></label>
+            <label className="stationary-check"><input type="checkbox" checked={stationaryConfirmed} onChange={event => setStationaryConfirmed(event.target.checked)} disabled={writeBusy} />Ich bestätige: Der Scooter steht sicher und wird während der Übertragung nicht bewegt.</label>
             <div className="button-row">
               <button
                 className="button"
@@ -1954,13 +1956,14 @@ export default function App() {
               </button>
               <button
                 className="button dark"
-                disabled={writeBusy || !stationaryConfirmed}
+                disabled={writeBusy || !stationaryConfirmed || !observedProfile}
                 onClick={async () => {
                   setWriteBusy(true);
                   try {
+                    if (!observedProfile) throw new Error("Die gewählte Fahrstufe wurde noch nicht ausgelesen.");
                     await bt.current?.applySettings({
                       stationaryConfirmed,
-                      profileGear: gear,
+                      profileGear: observedProfile.gear,
                       speedLimitGear: p.limit,
                       eabsLevel: p.regen,
                       frontStartLevel: p.frontStart,

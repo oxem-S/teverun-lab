@@ -11,7 +11,10 @@ export interface Telemetry {
   batteryPercent?: number;
   voltage?: number;
   temperature?: number;
+  /** Raw controller register, which can differ from the three display stages. */
   gear?: number;
+  displayGear?: number;
+  gearMapping?: 'ekfv-offset' | 'direct' | 'unknown';
   software?: string;
   hardware?: string;
   serial?: string;
@@ -29,7 +32,9 @@ export interface Telemetry {
 
 /** Register values are observations, never replacement defaults for missing readback. */
 export interface ObservedProfile {
+  /** Raw index retained unchanged when writing this profile. */
   gear: number;
+  displayGear?: number;
   speedLimit: number;
   eabsLevel: number;
   frontStartLevel: number;
@@ -143,7 +148,10 @@ export function settingsReadbackMatches(before: Uint8Array, after: Uint8Array, c
     if (command[index] !== 255) {
       const mask = index === 16 ? 0x17 : 255;
       if ((after[offset] & mask) !== (command[index] & mask)) return false;
-    } else if (index !== 16 && before[offset] !== after[offset]) return false;
+    } else if (index === 16) {
+      // Ignore runtime overlays, but verify every persistent system flag was preserved.
+      if ((before[offset] & 0x17) !== (after[offset] & 0x17)) return false;
+    } else if (before[offset] !== after[offset]) return false;
   }
   return true;
 }
@@ -203,9 +211,13 @@ function version(frame: Uint8Array, offset: number): string | undefined {
 
 const be16 = (bytes: Uint8Array, offset: number): number => bytes[offset] * 256 + bytes[offset + 1];
 
-export function decodeTelemetry(frames: CaptureFrame[]): Telemetry {
+export function decodeTelemetry(frames: CaptureFrame[], identityName = ''): Telemetry {
   const latest = new Map<number, Uint8Array>();
   const profiles = new Map<number, ObservedProfile>();
+  const ekfvOffset = /^(TDE|TAT)/i.test(identityName);
+  const displayGear = (raw: number): number | undefined => ekfvOffset
+    ? (raw >= 2 && raw <= 4 ? raw - 1 : undefined)
+    : (raw >= 1 && raw <= 3 ? raw : undefined);
   for (const captured of [...frames].sort((a, b) => a.capturedAt - b.capturedAt)) {
     if (captured.direction !== 'rx') continue;
     let bytes: Uint8Array;
@@ -215,11 +227,12 @@ export function decodeTelemetry(frames: CaptureFrame[]): Telemetry {
     if (bytes[1] === 0x71 && bytes[3] >= 1 && bytes[3] <= 5) {
       const front = bytes[8];
       const rear = bytes[9];
-      if (front >> 4 === rear >> 4 && (rear >> 4) >= 1 && (rear >> 4) <= 5
-        && (front & 15) >= 1 && (front & 15) <= 5 && (rear & 15) >= 1 && (rear & 15) <= 5
-        && [bytes[10], bytes[12], bytes[13]].every(value => value >= 1 && value <= 100)) {
+      if (front >> 4 === rear >> 4 && (rear >> 4) <= 5
+        && (front & 15) <= 5 && (rear & 15) <= 5
+        && [bytes[10], bytes[12], bytes[13]].every(value => value <= 100)) {
         profiles.set(bytes[3], {
           gear: bytes[3], speedLimit: bytes[10], eabsLevel: rear >> 4,
+          displayGear: displayGear(bytes[3]),
           frontStartLevel: front & 15, rearStartLevel: rear & 15,
           frontCurrent: bytes[12], rearCurrent: bytes[13],
         });
@@ -233,7 +246,11 @@ export function decodeTelemetry(frames: CaptureFrame[]): Telemetry {
   if (firmware) { result.software = version(firmware, 2); result.hardware = version(firmware, 6); }
   const config = latest.get(0x71);
   if (config) {
-    if (config[3] <= 5) result.gear = config[3];
+    if (config[3] >= 1 && config[3] <= 5) {
+      result.gear = config[3];
+      result.displayGear = displayGear(config[3]);
+      result.gearMapping = ekfvOffset ? 'ekfv-offset' : result.displayGear === undefined ? 'unknown' : 'direct';
+    }
     const wheel = config[6] / 10;
     if (wheel >= 5 && wheel <= 25.5) result.wheelInches = wheel;
     if ([36, 48, 52, 60, 72, 84].includes(config[15])) result.nominalVoltage = config[15];
@@ -293,7 +310,7 @@ export function createDemoFrames(): CaptureFrame[] {
   };
   add(0x42, Object.fromEntries(Array.from('DEMO-NO-DEVICE', (value, index) => [index + 2, value.charCodeAt(0)])));
   add(0x43, { 2: 5, 3: 4, 4: 19, 6: 1, 7: 0, 8: 0 });
-  for (let gear = 1; gear <= 5; gear++) {
+  for (let gear = 1; gear <= 3; gear++) {
     add(0x71, { 3: gear, 4: 0x40, 5: 30, 6: 110, 7: 120, 8: 0x22, 9: 0x22, 10: gear * 20, 11: 100, 12: 15 + gear * 5, 13: 15 + gear * 5, 14: 60, 15: 72 });
   }
   add(0x52, { 2: 3, 3: 5, 6: 39, 7: 16, 8: 82, 9: 98, 10: 65, 11: 65, 12: 66, 13: 65, 14: 65, 15: 66, 16: 65, 17: 66, 18: 65 });

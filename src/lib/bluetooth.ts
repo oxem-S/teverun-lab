@@ -32,6 +32,8 @@ export class TeverunBluetooth {
   private snapshotComplete = false;
   private auth = false;
   private ready = false;
+  private fault?: string;
+  private identityName = '';
   private session = 0;
   private incoming = new Uint8Array(0);
   private callback: TeverunBluetoothCallbacks;
@@ -41,17 +43,19 @@ export class TeverunBluetooth {
   get connected(): boolean { return this.ready && Boolean(this.device?.gatt?.connected); }
   get authenticated(): boolean { return this.auth; }
   get capture(): CaptureFrame[] { return this.frames.map(frame => ({ ...frame })); }
-  get telemetry(): Telemetry { return decodeTelemetry(this.frames); }
+  get telemetry(): Telemetry { return decodeTelemetry(this.frames, this.identityName); }
 
   async connect(): Promise<void> {
     if (!globalThis.navigator?.bluetooth?.requestDevice) throw new Error('Web Bluetooth fehlt. Bitte Chrome oder Edge verwenden.');
     if (this.connected) return;
     this.disconnect(false);
+    this.fault = undefined;
     const session = ++this.session;
     try {
-      this.callback.onStatus('Gerät auswählen …');
+      this.callback.onStatus('Bitte den eigenen Teverun in der Bluetooth-Auswahl wählen …');
       const device = await navigator.bluetooth.requestDevice({
-        filters: [{ namePrefix: 'T' }, { namePrefix: 'XY' }, { namePrefix: 'BT04' }, { services: [ISSC_SERVICE] }],
+        // Names and advertised services vary by firmware; validate UART and frames after selection.
+        acceptAllDevices: true,
         // Native discovery matches the entire FFxx prefix, not a known suffix.
         // Web Bluetooth requires each permitted service UUID in advance.
         optionalServices: [ISSC_SERVICE, RN_SERVICE, 'generic_access', ...Array.from({ length: 256 }, (_, index) => `0000${(0xff00 + index).toString(16)}-0000-1000-8000-00805f9b34fb`)],
@@ -95,6 +99,8 @@ export class TeverunBluetooth {
         const gapName = new TextDecoder().decode(value).replace(/\0/g, '').trim();
         if (gapName) name = gapName;
       } catch { /* GAP access is optional. */ }
+      if (session !== this.session || !this.connected) return;
+      this.identityName = name;
       this.callback.onDevice({ name: name || 'Teverun', id: device.id, services: services.map(item => item.uuid), ...this.modelEvidence(name) });
       this.callback.onStatus('Verbunden; Protokoll-Anmeldung läuft …');
       await this.enqueue(buildGreeting(0));
@@ -112,6 +118,7 @@ export class TeverunBluetooth {
     this.session++; this.clearKeepAlive(); this.auth = false; this.ready = false;
     this.snapshotComplete = false; this.snapshotAt = 0; this.latest.clear(); this.frames = [];
     this.incoming = new Uint8Array(0); this.writingSettings = false; this.writeChain = Promise.resolve();
+    this.identityName = '';
     try { this.device?.gatt?.disconnect(); } catch { /* device may already be gone */ }
     this.device = undefined; this.notify = undefined; this.write = undefined;
     if (announce) this.callback.onStatus('Getrennt');
@@ -141,14 +148,16 @@ export class TeverunBluetooth {
     const source = this.latest.get(0x71), motor = this.latest.get(0x72), battery = this.latest.get(0x52);
     if (!source || !motor || !battery || [source, motor, battery].some(frame => Date.now() - frame.capturedAt > 5000)) throw new Error('Aktuelle Controller- und Telemetriedaten fehlen');
     if (this.latest.has(0x79) || this.latest.has(0x7a) || /tetra/i.test(this.device?.name ?? '')) throw new Error('Viermotor-Plattform erkannt; Schreibprotokoll ist noch nicht verifiziert');
-    if (source.bytes[3] > 5 || !this.telemetry.serial || !this.telemetry.software || !this.telemetry.hardware) throw new Error('Die Controller-Plattform konnte nicht vollständig eingeordnet werden');
+    if (source.bytes[3] < 1 || source.bytes[3] > 5 || !this.telemetry.serial || !this.telemetry.software || !this.telemetry.hardware) throw new Error('Die Controller-Plattform konnte nicht vollständig eingeordnet werden');
     const speed = this.telemetry.speedKmh;
     if (speed === undefined) throw new Error('Geschwindigkeit unbekannt; Schreiben benötigt eine gültige aktuelle Messung und bestätigten Stillstand');
     if (speed > 0.5) throw new Error('Controller meldet Bewegung; Schreiben erst im Stand');
-    const change = buildSettingsChange(source.bytes, settings); const session = this.session; const sentAt = Date.now(); this.writingSettings = true;
+    const change = buildSettingsChange(source.bytes, settings); const session = this.session; this.writingSettings = true;
     try {
       this.callback.onStatus('Änderung wird übertragen; Rücklesung folgt …');
-      await this.enqueue(change); await this.enqueue(buildReadRequest(2));
+      await this.enqueue(change);
+      const sentAt = Date.now();
+      await this.enqueue(buildReadRequest(2));
       for (let attempt = 0; attempt < 25; attempt++) {
         if (session !== this.session || !this.connected) throw new Error('Verbindung während der Änderung getrennt');
         const after = this.latest.get(0x71);
@@ -190,11 +199,31 @@ export class TeverunBluetooth {
       if (!validFrame(bytes) || bytes[0] !== 0xaa) throw new Error('Ungültiger Befehlsrahmen');
       const buffer = bytes.slice().buffer;
       const action = write.properties.write ? write.writeValueWithResponse(buffer) : write.writeValueWithoutResponse(buffer);
-      await Promise.race([action, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('BLE-Schreiben hat das Zeitlimit überschritten')), 5000))]);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([action, new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => {
+            const error = new Error('BLE-Schreiben hat das Zeitlimit überschritten');
+            if (session === this.session) this.failConnection(error.message);
+            reject(error);
+          }, 5000);
+        })]);
+      } finally { if (timeout !== undefined) clearTimeout(timeout); }
       if (session !== this.session) throw new Error('Verbindung wurde während der Übertragung ersetzt'); this.record({ hex: bytesToHex(bytes), capturedAt: Date.now(), direction: 'tx', type: bytes[1].toString(16).padStart(2, '0') });
     }); this.writeChain = operation.catch(() => undefined); return operation;
   }
   private record(frame: CaptureFrame): void { this.frames.push(frame); if (this.frames.length > 4096) this.frames.shift(); this.callback.onFrame(frame); }
-  private requireConnection(): void { if (!this.connected || !this.write) throw new Error('Kein Teverun verbunden'); }
+  private failConnection(message: string): void {
+    this.fault = message; this.session++; this.clearKeepAlive();
+    this.ready = false; this.auth = false; this.snapshotComplete = false; this.writingSettings = false;
+    this.incoming = new Uint8Array(0);
+    try { this.device?.gatt?.disconnect(); } catch { /* a failed GATT link may already be disconnected */ }
+    this.device = undefined; this.notify = undefined; this.write = undefined;
+    this.callback.onStatus(`${message}. Verbindung beendet; bitte neu verbinden.`);
+  }
+  private requireConnection(): void {
+    if (this.fault) throw new Error(`${this.fault}. Bitte neu verbinden.`);
+    if (!this.connected || !this.write) throw new Error('Kein Teverun verbunden');
+  }
   private clearKeepAlive(): void { if (this.keepAlive) clearInterval(this.keepAlive); this.keepAlive = undefined; }
 }

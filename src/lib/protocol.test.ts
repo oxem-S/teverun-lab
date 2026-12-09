@@ -31,7 +31,7 @@ describe('Teverun wire protocol', () => {
     expect(telemetry.nominalVoltage).toBe(72);
     expect(telemetry.cellCount).toBe(20);
     expect(telemetry.cellsMv).toHaveLength(20);
-    expect(telemetry.profiles).toHaveLength(5);
+    expect(telemetry.profiles).toHaveLength(3);
   });
 
   it('preserves unknown settings in a partial change and verifies readback', () => {
@@ -52,5 +52,62 @@ describe('Teverun wire protocol', () => {
     expect(() => buildSettingsChange(source, { profileGear: 2, speedLimitGear: 30 })).toThrow(/Fahrstufe/);
     source[8] = 255; source[19] = crc8(source.subarray(0, 19));
     expect(() => buildSettingsChange(source, { profileGear: 1, frontStartLevel: 2 })).toThrow(/Originalprofil/);
+  });
+
+  it('keeps observed zero-valued profile settings instead of hiding the whole profile', () => {
+    const captured = createDemoFrames().find(frame => frame.type === '71')!;
+    const source = hexToBytes(captured.hex);
+    source[8] = 0; source[9] = 0; source[10] = 0; source[12] = 0; source[13] = 0;
+    source[19] = crc8(source.subarray(0, 19));
+    const telemetry = decodeTelemetry([{ ...captured, hex: bytesToHex(source) }]);
+    expect(telemetry.profiles).toEqual([{
+      gear: 1, displayGear: 1, speedLimit: 0, eabsLevel: 0, frontStartLevel: 0,
+      rearStartLevel: 0, frontCurrent: 0, rearCurrent: 0,
+    }]);
+    expect(() => buildSettingsChange(source, { eabsLevel: 1 })).not.toThrow();
+  });
+
+  it.each([0x01, 0x02, 0x04, 0x10])('detects an unintended persistent system flag change (%i)', bit => {
+    const source = hexToBytes(createDemoFrames().find(frame => frame.type === '71')!.hex);
+    const command = buildSettingsChange(source, { speedLimitGear: 80 });
+    const after = source.slice(); after[10] = 80; after[17] ^= bit;
+    after[19] = crc8(after.subarray(0, 19));
+    expect(command[16]).toBe(255);
+    expect(settingsReadbackMatches(source, after, command)).toBe(false);
+  });
+
+  it('ignores runtime overlays when verifying unchanged persistent system flags', () => {
+    const source = hexToBytes(createDemoFrames().find(frame => frame.type === '71')!.hex);
+    const command = buildSettingsChange(source, { speedLimitGear: 80 });
+    const after = source.slice(); after[10] = 80; after[17] ^= 0xe8;
+    after[19] = crc8(after.subarray(0, 19));
+    expect(settingsReadbackMatches(source, after, command)).toBe(true);
+  });
+
+  it.each(['TDE-example', 'TAT-example'])('maps the three eKFV display stages while preserving raw registers (%s)', name => {
+    const captured = createDemoFrames().find(frame => frame.type === '71')!;
+    const frames = [2, 3, 4].map((gear, index) => {
+      const bytes = hexToBytes(captured.hex); bytes[3] = gear;
+      bytes[19] = crc8(bytes.subarray(0, 19));
+      return { ...captured, capturedAt: captured.capturedAt + index, hex: bytesToHex(bytes) };
+    });
+    const telemetry = decodeTelemetry(frames, name);
+    expect(telemetry).toMatchObject({ gear: 4, displayGear: 3, gearMapping: 'ekfv-offset' });
+    expect(telemetry.profiles?.map(profile => [profile.gear, profile.displayGear])).toEqual([[2, 1], [3, 2], [4, 3]]);
+    const command = buildSettingsChange(hexToBytes(frames[2].hex), { profileGear: 4, speedLimitGear: 70 });
+    expect(command[3]).toBe(4);
+  });
+
+  it('uses direct stages 1–3 and leaves unidentified raw stages 4/5 without display mapping', () => {
+    expect(decodeTelemetry(createDemoFrames())).toMatchObject({ gear: 3, displayGear: 3, gearMapping: 'direct' });
+    const captured = createDemoFrames().find(frame => frame.type === '71')!;
+    for (const gear of [4, 5]) {
+      const bytes = hexToBytes(captured.hex); bytes[3] = gear; bytes[19] = crc8(bytes.subarray(0, 19));
+      const telemetry = decodeTelemetry([{ ...captured, hex: bytesToHex(bytes) }], 'T2-example');
+      expect(telemetry.gear).toBe(gear);
+      expect(telemetry.displayGear).toBeUndefined();
+      expect(telemetry.gearMapping).toBe('unknown');
+      expect(telemetry.profiles?.[0].displayGear).toBeUndefined();
+    }
   });
 });

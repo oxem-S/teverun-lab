@@ -24,6 +24,10 @@ export interface DumpAnalysis {
   issues: string[];
   preview: string;
   firmwareVersion?: string;
+  /** Untrusted label from the app's versioned capture envelope, not a verified model. */
+  deviceName?: string;
+  /** Preserved app capture origin: demo, imported/offline, or Bluetooth/live. */
+  captureSource?: 'demo' | 'import' | 'bluetooth';
 }
 
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -347,7 +351,8 @@ function bytePreview(bytes: Uint8Array): string {
 
 async function buildAnalysis(args: {
   name: string; raw: Uint8Array; format: string; analysisBytes?: Uint8Array; ranges?: DumpRegion[];
-  frames?: CaptureFrame[]; issues?: string[]; version?: string;
+  frames?: CaptureFrame[]; issues?: string[]; version?: string; deviceName?: string;
+  captureSource?: DumpAnalysis['captureSource'];
 }): Promise<DumpAnalysis> {
   const frames = args.frames ?? [];
   const rx = frames.filter((frame) => frame.direction === 'rx');
@@ -360,6 +365,8 @@ async function buildAnalysis(args: {
     entropy: entropy(base), frames, crcValid, crcInvalid, packetTypes: packetStats(frames),
     strings: printableStrings(base), regions: args.ranges ?? makeRegions(base), issues,
     preview: bytePreview(args.raw), ...(args.version ? { firmwareVersion: args.version } : {}),
+    ...(args.deviceName ? { deviceName: args.deviceName } : {}),
+    ...(args.captureSource ? { captureSource: args.captureSource } : {}),
   };
 }
 
@@ -390,8 +397,28 @@ export async function analyzeBytes(bytes: Uint8Array, name: string): Promise<Dum
       const parsed: unknown = JSON.parse(text);
       const frames = extractJsonFrames(parsed);
       const issues: string[] = [];
+      let deviceName: string | undefined;
+      let captureSource: DumpAnalysis['captureSource'];
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const envelope = parsed as Record<string, unknown>;
+        // Preserve identity/origin only for the app's documented envelope. Treat both as
+        // user-controlled labels; never infer a supported scooter model from deviceName.
+        if (envelope.schema === 'tev-lab.capture.v1' && Array.isArray(envelope.frames)) {
+          if (typeof envelope.deviceName === 'string') {
+            const candidate = envelope.deviceName.trim();
+            const hasControlCharacters = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(envelope.deviceName);
+            if (candidate.length > 0 && candidate.length <= 128 && !hasControlCharacters) {
+              deviceName = candidate;
+            } else if (candidate.length > 128 || hasControlCharacters) {
+              issues.push('Aufnahme-Metadaten: Gerätename wegen Länge oder Steuerzeichen verworfen.');
+            }
+          }
+          if (envelope.source === 'demo' || envelope.source === 'import' || envelope.source === 'bluetooth') {
+            captureSource = envelope.source;
+          } else if (envelope.source !== undefined) {
+            issues.push('Aufnahme-Metadaten: unbekannte Quelle verworfen.');
+          }
+        }
         if (envelope.payload && typeof envelope.payload === 'object' && typeof envelope.sha256 === 'string') {
           const expected = envelope.sha256.toLowerCase();
           try {
@@ -404,7 +431,7 @@ export async function analyzeBytes(bytes: Uint8Array, name: string): Promise<Dum
         }
       }
       const format = frames.length ? 'JSON · Gerätesicherung/Frames' : 'JSON · Datenstruktur';
-      return buildAnalysis({ name: safeName, raw: bytes, format, frames, issues });
+      return buildAnalysis({ name: safeName, raw: bytes, format, frames, issues, deviceName, captureSource });
     } catch (error) {
       return buildAnalysis({ name: safeName, raw: bytes, format: 'JSON (ungültig)', issues: [`JSON konnte nicht sicher gelesen werden: ${error instanceof Error ? error.message : 'unbekannter Fehler'}`] });
     }

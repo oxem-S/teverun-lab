@@ -8,7 +8,7 @@ The app is deliberately local-first: files are parsed in the browser, there is n
 
 - Web Bluetooth discovery for the documented ISSC and 0000FF UART families, notification reassembly, CRC-8 validation, authentication challenge handling and keep-alive.
 - Live speed, battery, voltage, temperature, gear, motor state, cell voltage and observed identity fields when the controller sends them.
-- Five local profile drafts, export, and guarded single-profile writes. Writes require explicit stationary confirmation, a fresh complete observation, authenticated protocol state and successful readback.
+- Three local profile drafts for the eKFV variant, export, and guarded single-profile writes. Writes require explicit stationary confirmation, a fresh complete observation, authenticated protocol state and successful readback.
 - Local analysis for binary dumps, Intel HEX and the documented Teverun trailer, native JSON captures and text Bluetooth logs. It reports SHA-256, entropy, ASCII fragments, packet counts, CRC quality and byte diffs.
 - An offline firmware inspector/patcher for the exact reviewed D5.4.14_11 and R5.4.19 reference images only. Unknown or modified images are rejected; this website never flashes a scooter.
 - A simulated demo session so the UI can be explored without hardware.

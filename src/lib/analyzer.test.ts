@@ -41,6 +41,8 @@ describe('capture parsing and local analysis', () => {
     expect(result.format).toBe('JSON · Gerätesicherung/Frames');
     expect(result.frames).toHaveLength(1);
     expect(result.crcValid).toBe(1);
+    expect(result.deviceName).toBeUndefined();
+    expect(result.captureSource).toBeUndefined();
   });
 
   it('round-trips the app session export at its 20,000-frame limit', async () => {
@@ -54,7 +56,7 @@ describe('capture parsing and local analysis', () => {
     }));
     const exported = JSON.stringify({
       schema: 'tev-lab.capture.v1', source: 'bluetooth', capturedAt: Date.now(),
-      deviceName: 'Teverun', complete: false, note: 'Rohpakete', frames,
+      deviceName: 'TDE-123456', complete: false, note: 'Rohpakete', frames,
     }, null, 2);
     expect(exported.length).toBeGreaterThan(1_000_000);
     expect(new TextEncoder().encode(exported).byteLength).toBeLessThan(32 * 1024 * 1024);
@@ -62,6 +64,31 @@ describe('capture parsing and local analysis', () => {
     expect(result.format).toBe('JSON · Gerätesicherung/Frames');
     expect(result.frames).toHaveLength(20_000);
     expect(result.crcValid).toBe(20_000);
+    expect(result.deviceName).toBe('TDE-123456');
+    expect(result.captureSource).toBe('bluetooth');
+  });
+
+  it.each(['demo', 'import', 'bluetooth'] as const)('preserves the %s source and device label of an app capture', async (source) => {
+    const exported = JSON.stringify({
+      schema: 'tev-lab.capture.v1', source, deviceName: ' TAT-123456 ',
+      frames: [{ hex: hex(frame(0x55, 0x71)), capturedAt: 1 }],
+    });
+    const result = await analyzeBytes(new TextEncoder().encode(exported), 'capture.json');
+    expect(result.deviceName).toBe('TAT-123456');
+    expect(result.captureSource).toBe(source);
+    expect(result.frames).toHaveLength(1);
+  });
+
+  it.each([
+    { schema: 'other-schema', deviceName: 'TDE-123456', source: 'demo', frames: [] },
+    { schema: 'tev-lab.capture.v1', deviceName: 'TDE-123456', source: 'demo', frames: {} },
+    { schema: 'tev-lab.capture.v1', deviceName: 'TDE-' + 'x'.repeat(125), source: 'live', frames: [] },
+    { schema: 'tev-lab.capture.v1', deviceName: '\nTDE-123456', source: {}, frames: [] },
+    { schema: 'tev-lab.capture.v1', deviceName: 'TDE-\u202e123456', source: 1, frames: [] },
+  ])('ignores unsupported or malformed capture metadata: %j', async (envelope) => {
+    const result = await analyzeBytes(new TextEncoder().encode(JSON.stringify(envelope)), 'capture.json');
+    expect(result.deviceName).toBeUndefined();
+    expect(result.captureSource).toBeUndefined();
   });
 
   it('reads the app CSV export with ISO timestamp, direction, type, and hex columns', () => {
