@@ -1,0 +1,12 @@
+node_modules/
+dist/
+output/
+.playwright-cli/
+*.local
+*.bin
+*.apk
+*.gpx
+*.dump
+*.log
+*.tsbuildinfo
+.npm-task-cache/

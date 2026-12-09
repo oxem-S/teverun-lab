@@ -1,0 +1,45 @@
+# Teverun-Protokoll: Grundlage und Grenzen
+
+TEV LAB implementiert die Schnittstelle eigenständig. Hier beschriebene Register sind durch bestehende Analyse und Quellcode belegt; die Website wurde noch nicht an einem echten Scooter verifiziert. Ein bekannter Paketaufbau beweist weder das Verkaufsmodell noch die Schreibkompatibilität sämtlicher Firmwarestände.
+
+## Quellen
+
+- Die vom Benutzer bereitgestellte lokale native App: `native-app/app/src/main/java/com/teverun/fighterpro/ble/BleClient.kt`, `BleProtocol.kt`, `TelemetryDecoder.kt`, `safety/BackupAnalyzer.kt`, `limits/SpeedLimitProtocol.kt`. Die Dateien wurden gelesen, aber weder private Dumps noch die APK werden veröffentlicht.
+- [Laufbursche Edition: BLE protocol reference](https://github.com/Laufbursche42/tr-lb-edition#ble-protocol-reference): GATT, Pakete, Feldpositionen, FF als „nicht ändern“, Plattformpräfixe und Unsicherheiten. Protokollfakten wurden unabhängig implementiert; kein Anwendungscode wurde übernommen.
+- [Web Bluetooth: Chrome Developers](https://developer.chrome.com/docs/capabilities/bluetooth): Browserauswahl und explizite Serviceberechtigungen.
+
+## GATT und Modellhinweise
+
+Die lokale App sucht Dienste mit Präfix `0000FF`; der exakte Suffix ist dort nicht festgelegt. Web Bluetooth bietet keine Präfixberechtigung. Daher werden die 256 Standard-UUIDs `0000FF00` bis `0000FFFF` mit der Bluetooth-Basis-UUID ausdrücklich als mögliche Dienste angefragt. Dies behauptet nicht, dass eine bestimmte Firmware FFF0 oder FFE0 verwendet.
+
+Der dokumentierte ISSC-Dienst lautet `49535343-fe7d-4ae5-8fa9-9fafd205e455`, Notify `49535343-1e4d-4bd9-ba61-23c647249616`, Write `49535343-aca3-481c-91ec-d85e28a60318`. Bei anderen unterstützten Diensten werden Characteristics anhand ihrer Eigenschaften gewählt. GAP Device Name wird zusätzlich gelesen, wenn verfügbar. Geräte können über die Namenspräfixe T/XY/BT04 oder den ISSC-Dienst ausgewählt werden. Die Browserauswahl erfordert eine ausdrückliche Nutzeraktion.
+
+T2 ist ein Hinweis auf eine neuere Plattform, TDE/TAT auf eine ältere regionale Plattform. Diese Präfixe bestätigen kein genaues Modell. Explizite Modellnamen im Gerätenamen werden als Namenskandidaten angezeigt. Die Website setzt keine automatisch vermutete Modellidentität als Schreibfreigabe ein. Viermotorpakete 79/7A und ein Tetra-Name sperren die vorhandenen Zweimotor-Schreibfunktionen.
+
+## Paketformat und Authentifizierung
+
+Ein Anwendungsframe enthält 20 Bytes. Ausgehend: `AA`, Befehl, 17 Nutzbytes, CRC. Eingehend: `55`, Typ, 17 Nutzbytes, CRC. CRC-8 verwendet Polynom 07, Initialwert 00, keine Spiegelung, kein finales XOR; sie deckt Bytes 0–18 ab und steht in Byte 19. Zahlen über mehrere Bytes sind Big Endian. Fehlerhafte Empfangsframes bleiben für die Diagnose erhalten, ändern aber keine Telemetrie oder Authentifizierung.
+
+Greeting/Keepalive: `AA 01 10 00 FF … CRC`, wiederholt etwa alle 6,5 Sekunden. Typ 81 mit Status 00 ist eine Challenge: Schritt 0 spiegelt vier Bytes; Schritt 1 verwendet deren Summe, Schritt 2 die CRC-8 und Schritt 3 `13572468 XOR Summe`, jeweils als 32-Bit Big Endian. Erst eine gültige Antwort `55 81 01` markiert die Sitzung als authentifiziert. Ein Controller, der nur nach Greeting streamt und keine explizite Bestätigung sendet, bleibt für Einstellungen gesperrt.
+
+## Gelesene Daten
+
+| RX-Typ | Beobachtungen |
+| --- | --- |
+| 42 | Serien-/Rahmennummer als ASCII in Bytes 2–18 |
+| 43 | Software 2–4 und Hardware 6–8 als dezimale Version |
+| 52 | Spannung BE16(2)/10; SOC Byte 8; Temperaturen Bytes 10–18 minus 40; Strom BE16(6)/10 minus 1000 |
+| 53 | Zellzahl Byte 14; Ladezustandsbit laut vorhandener App in Byte 5 |
+| 51/55/56 | Je acht Zellspannungen als BE16 ab Byte 2; Anzeige erst bei vollständiger plausibler Zellmenge |
+| 71 | Aktives Profil Byte 3; Radgröße Byte 6/10; Profilnibbles Bytes 8/9; Limit Byte 10; Globallimit Byte 11; Front-/Heckstromwerte 12/13; Nennspannung Byte 15 |
+| 72 | Motorflags und Messperiode in Bytes 15/16 |
+
+Die Geschwindigkeit wird anhand der Formel der bereitgestellten Legacy-App aus Messperiode und beobachteter Radgröße geschätzt. Nicht plausible Perioden, fehlende Radgröße und Sentinelwerte bleiben unbekannt. Unbekannte Geschwindigkeit wird nicht als Stillstand interpretiert. Bedeutung und Einheiten von Limit- und Stromregistern können je Firmware variieren; der Editor benennt Limitwerte deshalb als Rohwerte. Eine neue Firmwarevariante benötigt reale Dumps und einen Abgleich.
+
+## Einstellungsschreiben
+
+Der Browsereditor verwaltet fünf lokale Entwürfe getrennt von beobachteten Gerätekonfigurationen. Er sendet für das aktive Profil einen AA18-Frame, Modus 2, mit aktuellem Profilindex. Byte FF bedeutet unverändert; nur angefragte Felder werden belegt. Beim Ändern von Nibbles werden die bekannten Nachbarn erhalten und widersprüchliche Originalwerte führen zum Abbruch. Der Zielprofilindex muss der aktuellen gültigen Rücklesung entsprechen. Der globale Limitwert wird vom Profileditor nicht mitgesendet.
+
+Vorausgesetzt werden aktuelle gültige Identitäts-, Versions-, Akku- und Controllerpakete, bestätigte Authentifizierung, ein frischer Snapshot und eine ausdrückliche Stillstandsbestätigung. Unbekannte oder gemeldete Bewegung verhindert den Schreibversuch. Die Website bestätigt Erfolg erst durch ein nach dem Senden empfangenes, geprüftes 71-Paket mit passenden geänderten Werten und unveränderten übrigen Registern. Bei fehlender Bestätigung erfolgt kein automatischer Wiederholungsversuch.
+
+Der Snapshot ist eine Rohdatenaufnahme, kein Firmwaredump und kein vollständiges Recoverybackup. Viele Controller senden jeweils nur das aktive Profil; weitere Profile müssen am Display ausgewählt und einzeln beobachtet werden. Firmwareflash, Motorbitänderungen und nicht bestätigte Hardwareparameter sind nicht durch diese Schnittstelle freigegeben. Die Datei-Patchfunktion arbeitet unabhängig davon ausschließlich an lokal geöffneten Firmwaredateien.
