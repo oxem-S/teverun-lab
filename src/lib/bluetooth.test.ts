@@ -67,12 +67,14 @@ describe('Web Bluetooth connection and transaction boundaries', () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date('2026-12-09T12:00:00Z')); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-  it('offers devices independently of their advertised name while granting known UART service access', async () => {
+  it('offers only devices whose advertised name starts with TD in any letter case', async () => {
     const rig = fixture();
     await rig.bluetooth.connect();
     const options = rig.requestDevice.mock.calls[0]![0] as RequestDeviceOptions | undefined;
-    expect(options).toMatchObject({ acceptAllDevices: true });
-    expect(options).not.toHaveProperty('filters');
+    expect(options).not.toHaveProperty('acceptAllDevices');
+    expect((options as RequestDeviceOptions & { filters?: BluetoothLEScanFilter[] })?.filters).toEqual([
+      { namePrefix: 'TD' }, { namePrefix: 'Td' }, { namePrefix: 'tD' }, { namePrefix: 'td' },
+    ]);
     expect(options?.optionalServices).toContain('0000fff0-0000-1000-8000-00805f9b34fb');
     expect(options?.optionalServices).toContain('0003cdd0-0000-1000-8000-00805f9b0131');
     expect(rig.bluetooth.connected).toBe(true);

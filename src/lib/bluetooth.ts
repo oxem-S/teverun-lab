@@ -15,6 +15,9 @@ const ISSC_SERVICE = '49535343-fe7d-4ae5-8fa9-9fafd205e455';
 const ISSC_NOTIFY = '49535343-1e4d-4bd9-ba61-23c647249616';
 const ISSC_WRITE = '49535343-aca3-481c-91ec-d85e28a60318';
 const RN_SERVICE = '0003cdd0-0000-1000-8000-00805f9b0131';
+// Web Bluetooth namePrefix matching is case-sensitive. Keep all four case
+// variants so the browser only offers names whose first two characters are TD.
+const DEVICE_NAME_FILTERS: BluetoothLEScanFilter[] = ['TD', 'Td', 'tD', 'td'].map(namePrefix => ({ namePrefix }));
 const COMMON_UART_SERVICES = [ISSC_SERVICE, RN_SERVICE, ...[0xfff0, 0xffe0, 0xffe1, 0xff00, 0xffe5, 0xfff6, 0xffb0]
   .map(value => `0000${value.toString(16)}-0000-1000-8000-00805f9b34fb`)];
 const SNAPSHOT_TYPES = [0x42, 0x43, 0x52, 0x53, 0x71, 0x72];
@@ -65,8 +68,9 @@ export class TeverunBluetooth {
     try {
       this.callback.onStatus('Bitte den eigenen Teverun in der Bluetooth-Auswahl wählen …');
       const device = await navigator.bluetooth.requestDevice({
-        // Names and advertised services vary by firmware; validate UART and frames after selection.
-        acceptAllDevices: true,
+        // Firmware names vary after the TD model prefix, while the browser's
+        // namePrefix matching is case-sensitive. The four filters are ORed.
+        filters: DEVICE_NAME_FILTERS,
         // Native discovery matches the entire FFxx prefix, not a known suffix.
         // Web Bluetooth requires each permitted service UUID in advance.
         optionalServices: [ISSC_SERVICE, RN_SERVICE, 'generic_access', ...Array.from({ length: 256 }, (_, index) => `0000${(0xff00 + index).toString(16)}-0000-1000-8000-00805f9b34fb`)],
