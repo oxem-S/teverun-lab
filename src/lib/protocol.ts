@@ -18,8 +18,59 @@ export interface Telemetry {
   software?: string;
   hardware?: string;
   serial?: string;
+  batteryCode?: string;
+  displayVersion?: string;
+  batteryVersion?: string;
+  lightControllerVersion?: string;
+  frontControllerVersion?: string;
+  rearControllerVersion?: string;
   rearEnabled?: boolean;
   dualMotor?: boolean;
+  frontMotorCurrentA?: number;
+  rearMotorCurrentA?: number;
+  frontMotorTemperature?: number;
+  rearMotorTemperature?: number;
+  poleVoltage?: number;
+  stateOfHealth?: number;
+  temperatureMin?: number;
+  temperatureMax?: number;
+  capacityRaw?: number;
+  chargeCounter?: number;
+  chargeMosfetState?: number;
+  dischargeMosfetState?: number;
+  balanceMask?: number;
+  minCellVoltageMv?: number;
+  maxCellVoltageMv?: number;
+  warningActive?: boolean;
+  warningBytes?: number[];
+  cruise?: number;
+  absEnabled?: boolean;
+  startMode?: number;
+  motorPolePairs?: number;
+  protectionTemperature?: number;
+  lowVoltageThreshold?: number;
+  economyMode?: boolean;
+  antiTheftMode?: boolean;
+  unitMiles?: boolean;
+  smartBms?: boolean;
+  unlockState?: number;
+  rawSpeedPeriod?: number;
+  averageSpeedKmh?: number;
+  maxSpeedKmh?: number;
+  tripKm?: number;
+  totalKm?: number;
+  energyFeedback?: number;
+  batteryLocked?: boolean;
+  gpsLocked?: boolean;
+  powerMode?: boolean;
+  lightSensor?: boolean;
+  voiceEnabled?: boolean;
+  customKeyFunction?: number;
+  tetraDetected?: boolean;
+  rightFrontMotorCurrentA?: number;
+  rightRearMotorCurrentA?: number;
+  rightFrontMotorTemperature?: number;
+  rightRearMotorTemperature?: number;
   cellsMv?: number[];
   cellCount?: number;
   nominalVoltage?: number;
@@ -27,6 +78,7 @@ export interface Telemetry {
   speedLimit?: number;
   currentA?: number;
   charging?: boolean;
+  chargeStatus?: number;
   profiles?: ObservedProfile[];
 }
 
@@ -210,6 +262,8 @@ function version(frame: Uint8Array, offset: number): string | undefined {
 }
 
 const be16 = (bytes: Uint8Array, offset: number): number => bytes[offset] * 256 + bytes[offset + 1];
+const be24 = (bytes: Uint8Array, offset: number): number => bytes[offset] * 65536 + bytes[offset + 1] * 256 + bytes[offset + 2];
+const be32 = (bytes: Uint8Array, offset: number): number => bytes[offset] * 16777216 + bytes[offset + 1] * 65536 + bytes[offset + 2] * 256 + bytes[offset + 3];
 
 export function decodeTelemetry(frames: CaptureFrame[], identityName = ''): Telemetry {
   const latest = new Map<number, Uint8Array>();
@@ -240,10 +294,24 @@ export function decodeTelemetry(frames: CaptureFrame[], identityName = ''): Tele
     }
   }
   const result: Telemetry = {};
+  const isVer2 = /^T2/i.test(identityName);
+  const batteryCodeFrame = latest.get(0x41);
+  if (batteryCodeFrame) result.batteryCode = ascii(batteryCodeFrame, 2, 18);
   const identity = latest.get(0x42);
   if (identity) result.serial = ascii(identity, 2, 19);
   const firmware = latest.get(0x43);
   if (firmware) { result.software = version(firmware, 2); result.hardware = version(firmware, 6); }
+  const components = latest.get(0x44);
+  if (components) {
+    result.displayVersion = version(components, 4);
+    result.batteryVersion = version(components, 10);
+    result.lightControllerVersion = version(components, 16);
+  }
+  const controllers = latest.get(0x45);
+  if (controllers) {
+    result.rearControllerVersion = version(controllers, 4);
+    result.frontControllerVersion = version(controllers, 10);
+  }
   const config = latest.get(0x71);
   if (config) {
     if (config[3] >= 1 && config[3] <= 5) {
@@ -255,20 +323,61 @@ export function decodeTelemetry(frames: CaptureFrame[], identityName = ''): Tele
     if (wheel >= 5 && wheel <= 25.5) result.wheelInches = wheel;
     if ([36, 48, 52, 60, 72, 84].includes(config[15])) result.nominalVoltage = config[15];
     if (config[11] >= 1 && config[11] <= 100) result.speedLimit = config[11];
+    if (config[2] !== 255) result.unlockState = config[2];
+    if (config[4] !== 255) {
+      const flags = config[4];
+      result.cruise = ((flags >> 2) & 1) * 2 + ((flags >> 1) & 1);
+      result.absEnabled = Boolean(flags & 8);
+      result.startMode = (flags >> 6) & 1;
+    }
+    if (config[5] !== 255) result.motorPolePairs = config[5];
+    if (config[7] !== 255) result.protectionTemperature = config[7];
+    const lowVoltage = ({ 36: 30, 48: 39, 52: 42, 60: 48, 72: 60, 84: 69 } as Record<number, number>)[config[14]];
+    if (lowVoltage !== undefined) result.lowVoltageThreshold = lowVoltage;
+    if (config[17] !== 255) {
+      result.economyMode = Boolean(config[17] & 1);
+      result.unitMiles = Boolean(config[17] & 2);
+      result.antiTheftMode = Boolean(config[17] & 4);
+      result.smartBms = Boolean(config[17] & 16);
+    }
   }
   const battery = latest.get(0x52);
   if (battery) {
     if (battery[8] <= 100) result.batteryPercent = battery[8];
+    if (battery[9] <= 100) result.stateOfHealth = battery[9];
     const volts = be16(battery, 2) / 10;
     if (volts >= 20 && volts <= 130) result.voltage = volts;
-    const temperatures = Array.from(battery.subarray(10, 19)).filter(value => value > 0 && value < 166).map(value => value - 40);
-    if (temperatures.length) result.temperature = Math.max(...temperatures);
+    const poleVolts = be16(battery, 4) / 10;
+    if (poleVolts >= 20 && poleVolts <= 130) result.poleVoltage = poleVolts;
+    const temperatures = Array.from(battery.subarray(10, 17)).filter(value => value > 0 && value < 166).map(value => value - 40);
+    if (temperatures.length) {
+      result.temperature = Math.max(...temperatures);
+      result.temperatureMax = Math.max(...temperatures);
+      result.temperatureMin = Math.min(...temperatures);
+    }
+    if (battery[17] > 0 && battery[17] < 166) {
+      result.temperatureMax = battery[17] - 40;
+      result.temperature = Math.max(result.temperature ?? -40, result.temperatureMax);
+    }
+    if (battery[18] > 0 && battery[18] < 166) result.temperatureMin = battery[18] - 40;
     if (be16(battery, 6) !== 65535) result.currentA = be16(battery, 6) / 10 - 1000;
   }
   const state = latest.get(0x53);
   if (state) {
     if (state[14] >= 1 && state[14] <= 24) result.cellCount = state[14];
     if (state[5] === 1 || state[5] === 2) result.charging = state[5] === 2;
+    if (state[5] !== 255) result.chargeMosfetState = state[5];
+    if (state[6] !== 255) result.dischargeMosfetState = state[6];
+    if (state[7] !== 255) result.balanceMask = state[7];
+    // T2/BMS v2 places capacity at t[10:11]; older packs use t[8:9].
+    const capacity = be16(state, isVer2 ? 10 : 8);
+    if (capacity !== 65535) result.capacityRaw = capacity;
+    const cycles = be32(state, 10);
+    if (cycles !== 0xffffffff) result.chargeCounter = cycles;
+    const maxCell = be16(state, 15);
+    const minCell = be16(state, 17);
+    if (maxCell >= 2000 && maxCell <= 5000) result.maxCellVoltageMv = maxCell;
+    if (minCell >= 2000 && minCell <= 5000) result.minCellVoltageMv = minCell;
   }
   if (result.cellCount) {
     const cells: number[] = [];
@@ -285,12 +394,44 @@ export function decodeTelemetry(frames: CaptureFrame[], identityName = ''): Tele
   if (motor) {
     if (motor[3] !== 255) result.dualMotor = Boolean(motor[3] & 8);
     if (motor[11] !== 255) result.rearEnabled = Boolean(motor[11] & 8);
+    if (be16(motor, 4) !== 65535) result.frontMotorCurrentA = be16(motor, 4) / 10;
+    if (be16(motor, 12) !== 65535) result.rearMotorCurrentA = be16(motor, 12) / 10;
+    if (motor[9] > 0 && motor[9] < 166) result.frontMotorTemperature = motor[9];
+    if (motor[17] > 0 && motor[17] < 166) result.rearMotorTemperature = motor[17];
     const period = be16(motor, 15);
+    if (period > 0 && period < 65535) result.rawSpeedPeriod = period;
     // Period-based estimate from the legacy APK; zero/sentinel is not proof of standstill.
     if (result.wheelInches && period > 0 && period < 65535) {
       const speed = Math.PI * result.wheelInches / period * 3600000 / 63360 * 1.6093439;
       if (speed > 0 && speed <= 160) result.speedKmh = speed;
     }
+  }
+  const errors = latest.get(0x54);
+  if (errors) {
+    result.warningBytes = Array.from(errors.subarray(2, 19));
+    if (errors[17] === 1 || errors[17] === 2) result.chargeStatus = errors[17];
+    result.warningActive = result.warningBytes.some((value, index) => value > (index === 0 || index === 2 ? 1 : index === 16 ? 0 : 2));
+  }
+  const trip = latest.get(0x73);
+  if (trip) {
+    result.averageSpeedKmh = be16(trip, 2) / 10;
+    result.maxSpeedKmh = be16(trip, 4) / 10;
+    result.tripKm = be16(trip, 6) / 10;
+    result.totalKm = be24(trip, 8);
+    result.energyFeedback = be16(trip, 11) / 10;
+    if (trip[16] !== 255) { result.batteryLocked = Boolean(trip[16] & 1); result.gpsLocked = Boolean(trip[16] & 2); }
+    if (trip[17] !== 255) result.customKeyFunction = trip[17];
+    if (trip[18] !== 255) { result.powerMode = Boolean(trip[18] & 8); result.lightSensor = Boolean(trip[18] & 16); result.voiceEnabled = Boolean(trip[18] & 32); }
+  }
+  const tetra = latest.get(0x7a);
+  if (tetra || latest.has(0x79)) {
+    result.tetraDetected = true;
+  }
+  if (tetra) {
+    if (be16(tetra, 4) !== 65535) result.rightFrontMotorCurrentA = be16(tetra, 4) / 10;
+    if (be16(tetra, 12) !== 65535) result.rightRearMotorCurrentA = be16(tetra, 12) / 10;
+    if (tetra[9] > 0 && tetra[9] < 166) result.rightFrontMotorTemperature = tetra[9];
+    if (tetra[17] > 0 && tetra[17] < 166) result.rightRearMotorTemperature = tetra[17];
   }
   if (profiles.size) result.profiles = [...profiles.values()].sort((a, b) => a.gear - b.gear);
   return result;
@@ -308,13 +449,16 @@ export function createDemoFrames(): CaptureFrame[] {
     bytes[19] = crc8(bytes.subarray(0, 19));
     frames.push({ hex: bytesToHex(bytes), capturedAt: now + frames.length, direction: 'rx', type: type.toString(16) });
   };
+  add(0x41, Object.fromEntries(Array.from('BAT-DEMO', (value, index) => [index + 2, value.charCodeAt(0)])));
   add(0x42, Object.fromEntries(Array.from('DEMO-NO-DEVICE', (value, index) => [index + 2, value.charCodeAt(0)])));
   add(0x43, { 2: 5, 3: 4, 4: 19, 6: 1, 7: 0, 8: 0 });
+  add(0x44, { 4: 2, 5: 1, 6: 3, 10: 4, 11: 5, 12: 6, 16: 7, 17: 8, 18: 9 });
+  add(0x45, { 4: 3, 5: 2, 6: 1, 10: 9, 11: 8, 12: 7 });
   for (let gear = 1; gear <= 3; gear++) {
     add(0x71, { 3: gear, 4: 0x40, 5: 30, 6: 110, 7: 120, 8: 0x22, 9: 0x22, 10: gear * 20, 11: 100, 12: 15 + gear * 5, 13: 15 + gear * 5, 14: 60, 15: 72 });
   }
-  add(0x52, { 2: 3, 3: 5, 6: 39, 7: 16, 8: 82, 9: 98, 10: 65, 11: 65, 12: 66, 13: 65, 14: 65, 15: 66, 16: 65, 17: 66, 18: 65 });
-  add(0x53, { 5: 1, 14: 20 });
+  add(0x52, { 2: 3, 3: 5, 4: 3, 5: 4, 6: 39, 7: 16, 8: 82, 9: 98, 10: 65, 11: 65, 12: 66, 13: 65, 14: 65, 15: 66, 16: 65, 17: 66, 18: 65 });
+  add(0x53, { 2: 1, 3: 2, 5: 1, 6: 2, 7: 3, 8: 0x01, 9: 0xf4, 10: 0, 11: 0, 12: 0, 13: 12, 14: 20, 15: 0x0f, 16: 0x09, 17: 0x0e, 18: 0xf0 });
   for (let bank = 0; bank < 3; bank++) {
     const fields: Record<number, number> = {};
     for (let index = 0; index < 8; index++) {
@@ -324,6 +468,8 @@ export function createDemoFrames(): CaptureFrame[] {
     }
     add([0x51, 0x55, 0x56][bank], fields);
   }
-  add(0x72, { 3: 8, 11: 8, 15: 1, 16: 44 });
+  add(0x72, { 3: 8, 4: 0, 5: 50, 9: 55, 11: 8, 12: 0, 13: 40, 15: 1, 16: 44, 17: 57 });
+  add(0x54, {});
+  add(0x73, { 2: 0, 3: 250, 4: 1, 5: 200, 6: 0, 7: 75, 8: 0, 9: 0, 10: 30, 11: 0, 12: 11, 16: 1, 17: 4, 18: 0x38 });
   return frames;
 }

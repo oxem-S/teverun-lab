@@ -15,16 +15,17 @@ const ISSC_SERVICE = '49535343-fe7d-4ae5-8fa9-9fafd205e455';
 const ISSC_NOTIFY = '49535343-1e4d-4bd9-ba61-23c647249616';
 const ISSC_WRITE = '49535343-aca3-481c-91ec-d85e28a60318';
 const RN_SERVICE = '0003cdd0-0000-1000-8000-00805f9b0131';
+const NORDIC_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 // Web Bluetooth namePrefix matching is case-sensitive. Keep all four case
 // variants so the browser only offers names whose first two characters are TD.
 const DEVICE_NAME_FILTERS: BluetoothLEScanFilter[] = ['TD', 'Td', 'tD', 'td'].map(namePrefix => ({ namePrefix }));
-const COMMON_UART_SERVICES = [ISSC_SERVICE, RN_SERVICE, ...[0xfff0, 0xffe0, 0xffe1, 0xff00, 0xffe5, 0xfff6, 0xffb0]
+const COMMON_UART_SERVICES = [ISSC_SERVICE, RN_SERVICE, NORDIC_SERVICE, ...[0xfff0, 0xffe0, 0xffe1, 0xff00, 0xffe5, 0xfff6, 0xffb0, 0xfcf0, 0xfdf0, 0xfef0]
   .map(value => `0000${value.toString(16)}-0000-1000-8000-00805f9b34fb`)];
 const SNAPSHOT_TYPES = [0x42, 0x43, 0x52, 0x53, 0x71, 0x72];
 const pause = (milliseconds: number): Promise<void> => new Promise(resolve => setTimeout(resolve, milliseconds));
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const discoveryUnavailable = (error: unknown): boolean => error instanceof DOMException && ['NotFoundError', 'NetworkError', 'InvalidStateError'].includes(error.name);
-const supportedService = (uuid: string): boolean => /^(495353|0000ff)/i.test(uuid) || uuid.toLowerCase() === RN_SERVICE;
+const supportedService = (uuid: string): boolean => /^(495353|0000f[cdef])/i.test(uuid) || uuid.toLowerCase() === RN_SERVICE || uuid.toLowerCase() === NORDIC_SERVICE;
 type UartConnection = {
   notify: BluetoothRemoteGATTCharacteristic;
   write: BluetoothRemoteGATTCharacteristic;
@@ -73,7 +74,7 @@ export class TeverunBluetooth {
         filters: DEVICE_NAME_FILTERS,
         // Native discovery matches the entire FFxx prefix, not a known suffix.
         // Web Bluetooth requires each permitted service UUID in advance.
-        optionalServices: [ISSC_SERVICE, RN_SERVICE, 'generic_access', ...Array.from({ length: 256 }, (_, index) => `0000${(0xff00 + index).toString(16)}-0000-1000-8000-00805f9b34fb`)],
+        optionalServices: [ISSC_SERVICE, RN_SERVICE, NORDIC_SERVICE, 'generic_access', ...Array.from({ length: 1024 }, (_, index) => `0000${(0xfc00 + index).toString(16)}-0000-1000-8000-00805f9b34fb`)],
       });
       if (session !== this.session) return;
       this.device = device;

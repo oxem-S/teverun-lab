@@ -1252,6 +1252,39 @@ export default function App() {
                   </Empty>
                 )}
               </Card>
+              <div className="two-columns">
+                <Card title="BMS-Details" eyebrow="WEITERE AUSGELESENE WERTE">
+                  <dl className="data-list">
+                    <dt>Gesundheit (SOH)</dt><dd>{display(values.stateOfHealth)} %</dd>
+                    <dt>Strom</dt><dd>{display(values.currentA, 1)} A</dd>
+                    <dt>Polspannung</dt><dd>{display(values.poleVoltage, 1)} V</dd>
+                    <dt>Temperaturbereich</dt><dd>{display(values.temperatureMin)}–{display(values.temperatureMax)} °C</dd>
+                    <dt>Ladezähler (Rohwert)</dt><dd>{display(values.chargeCounter)}</dd>
+                    <dt>Kapazität (Rohwert)</dt><dd>{display(values.capacityRaw)}</dd>
+                    <dt>Lade-MOS / Entlade-MOS</dt><dd>{display(values.chargeMosfetState)} / {display(values.dischargeMosfetState)}</dd>
+                    <dt>Balancing-Maske</dt><dd>{values.balanceMask === undefined ? "—" : `0x${values.balanceMask.toString(16).padStart(2, "0")}`}</dd>
+                    <dt>Zellgrenzen</dt><dd>{display(values.minCellVoltageMv)}–{display(values.maxCellVoltageMv)} mV</dd>
+                    <dt>Warnbytes / Ladestatus</dt><dd>{values.warningActive === undefined ? "—" : values.warningActive ? "Warnung erkannt" : "Keine Rohwarnung"} / {display(values.chargeStatus)}</dd>
+                  </dl>
+                  <p className="muted small">Kapazität, MOSFET- und Warnfelder sind Firmware-Rohwerte. Ihre Bedeutung kann je BMS-Variante abweichen.</p>
+                </Card>
+                <Card title="Motor & Fahrt" eyebrow="CONTROLLER-TELEMETRIE">
+                  <dl className="data-list">
+                    <dt>Vorne / hinten Strom</dt><dd>{display(values.frontMotorCurrentA, 1)} / {display(values.rearMotorCurrentA, 1)} A</dd>
+                    <dt>Vorne / hinten Temp.-Rohwert</dt><dd>{display(values.frontMotorTemperature)} / {display(values.rearMotorTemperature)}</dd>
+                    <dt>Durchschnitt / Maximum*</dt><dd>{display(values.averageSpeedKmh, 1)} / {display(values.maxSpeedKmh, 1)} km/h</dd>
+                    <dt>Strecke / Gesamt*</dt><dd>{display(values.tripKm, 1)} / {display(values.totalKm)} km</dd>
+                    <dt>Energierückgewinnung</dt><dd>{display(values.energyFeedback, 1)}</dd>
+                    <dt>Geschwindigkeitsrohwert</dt><dd>{display(values.rawSpeedPeriod)}</dd>
+                    <dt>Fahrmodus / Startmodus</dt><dd>{display(values.cruise)} / {display(values.startMode)}</dd>
+                    <dt>ABS / Anti-Diebstahl</dt><dd>{values.absEnabled === undefined ? "—" : values.absEnabled ? "an" : "aus"} / {values.antiTheftMode === undefined ? "—" : values.antiTheftMode ? "an" : "aus"}</dd>
+                    <dt>Polpaare / Schutztemp.</dt><dd>{display(values.motorPolePairs)} / {display(values.protectionTemperature)} °C</dd>
+                    <dt>Unterspannungsgrenze</dt><dd>{display(values.lowVoltageThreshold)} V</dd>
+                    <dt>Einheit / Smart-BMS</dt><dd>{values.unitMiles === undefined ? "—" : values.unitMiles ? "Meilen" : "Kilometer"} / {values.smartBms === undefined ? "—" : values.smartBms ? "an" : "aus"}</dd>
+                  </dl>
+                  <p className="muted small">* 0x73 ist firmwareabhängig: Legacy-Geräte liefern hier Statistik, andere melden den Custom-Key. Motortemperaturen bleiben als Rohwerte gekennzeichnet.</p>
+                </Card>
+              </div>
             </>
           )}
           {view === "analysis" && (
@@ -1661,6 +1694,12 @@ export default function App() {
                     <dd>{telemetry.software ?? "—"}</dd>
                     <dt>Hardware</dt>
                     <dd>{telemetry.hardware ?? "—"}</dd>
+                    <dt>Batteriecode</dt>
+                    <dd>{telemetry.batteryCode ?? "—"}</dd>
+                    <dt>Display / Batterie / Licht</dt>
+                    <dd>{[telemetry.displayVersion, telemetry.batteryVersion, telemetry.lightControllerVersion].map(value => value ?? "—").join(" / ")}</dd>
+                    <dt>Controller vorne / hinten</dt>
+                    <dd>{telemetry.frontControllerVersion ?? "—"} / {telemetry.rearControllerVersion ?? "—"}</dd>
                     <dt>GATT-Dienste</dt>
                     <dd className="service-list">
                       {device?.services.join("\n") || "—"}
@@ -1697,6 +1736,23 @@ export default function App() {
                   </button>
                 </Card>
               </div>
+              <Card title="Ausgelesene Statusfelder" eyebrow="TELEMETRIE / 55-FRAMES">
+                <div className="two-columns">
+                  <dl className="data-list">
+                    <dt>SOH / Strom</dt><dd>{display(telemetry.stateOfHealth)} % / {display(telemetry.currentA, 1)} A</dd>
+                    <dt>Aktive Fahrstufe</dt><dd>{display(telemetry.displayGear)} (Rohwert {display(telemetry.gear)})</dd>
+                    <dt>Warnstatus</dt><dd>{telemetry.warningActive === undefined ? "—" : telemetry.warningActive ? "Rohwarnung erkannt" : "Keine Rohwarnung"}</dd>
+                    <dt>Fahrt</dt><dd>{display(telemetry.tripKm, 1)} km · gesamt {display(telemetry.totalKm, 1)} km</dd>
+                  </dl>
+                  <dl className="data-list">
+                    <dt>Dualmotor / Heck</dt><dd>{telemetry.dualMotor === undefined ? "—" : telemetry.dualMotor ? "Dual" : "Einzel"} / {telemetry.rearEnabled === undefined ? "—" : telemetry.rearEnabled ? "an" : "aus"}</dd>
+                    <dt>Custom-Key-Rohwert</dt><dd>{display(telemetry.customKeyFunction)}</dd>
+                    <dt>Lock / GPS</dt><dd>{telemetry.batteryLocked === undefined ? "—" : telemetry.batteryLocked ? "gesperrt" : "frei"} / {telemetry.gpsLocked === undefined ? "—" : telemetry.gpsLocked ? "gesperrt" : "frei"}</dd>
+                    <dt>Tetra-Zusatzachse</dt><dd>{telemetry.tetraDetected === undefined ? "nicht gesehen" : "erkannt"}</dd>
+                  </dl>
+                </div>
+                <p className="muted small">Jedes Feld stammt aus einer empfangenen, CRC-geprüften Meldung. Rohwerte werden als solche bezeichnet, wenn die Modellzuordnung nicht sicher ist.</p>
+              </Card>
               <Card
                 title="Paketinspektor"
                 eyebrow="RAW / BLE"

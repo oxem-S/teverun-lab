@@ -32,6 +32,21 @@ describe('Teverun wire protocol', () => {
     expect(telemetry.cellCount).toBe(20);
     expect(telemetry.cellsMv).toHaveLength(20);
     expect(telemetry.profiles).toHaveLength(3);
+    expect(telemetry.batteryCode).toBe('BAT-DEMO');
+    expect(telemetry.displayVersion).toBe('2.1.3');
+    expect(telemetry.frontControllerVersion).toBe('9.8.7');
+    expect(telemetry.stateOfHealth).toBe(98);
+    expect(telemetry.chargeCounter).toBe(12);
+    expect(telemetry.frontMotorCurrentA).toBe(5);
+    expect(telemetry.rearMotorCurrentA).toBe(4);
+    expect(telemetry.averageSpeedKmh).toBe(25);
+    expect(telemetry.tripKm).toBe(7.5);
+    expect(telemetry.totalKm).toBe(30);
+    expect(telemetry.customKeyFunction).toBe(4);
+    expect(telemetry.absEnabled).toBe(false);
+    expect(telemetry.motorPolePairs).toBe(30);
+    expect(telemetry.protectionTemperature).toBe(120);
+    expect(telemetry.lowVoltageThreshold).toBe(48);
   });
 
   it('preserves unknown settings in a partial change and verifies readback', () => {

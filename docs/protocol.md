@@ -10,7 +10,7 @@ TEV LAB implementiert die Schnittstelle eigenständig. Hier beschriebene Registe
 
 ## GATT und Modellhinweise
 
-Die lokale App sucht Dienste mit Präfix `0000FF`; der exakte Suffix ist dort nicht festgelegt. Web Bluetooth bietet keine Präfixberechtigung. Daher werden die 256 Standard-UUIDs `0000FF00` bis `0000FFFF` mit der Bluetooth-Basis-UUID ausdrücklich als mögliche Dienste angefragt. Dies behauptet nicht, dass eine bestimmte Firmware FFF0 oder FFE0 verwendet.
+Die lokale App sucht Dienste mit Präfix `0000FF`; der exakte Suffix ist dort nicht festgelegt. Öffentliche Treiber ergänzen ISSC-, RN487x-, Nordic- sowie FCxx–FFxx-Vendor-Dienste. Web Bluetooth bietet keine Präfixberechtigung. Daher werden diese bekannten UART-Kandidaten ausdrücklich als mögliche Dienste angefragt. Dies behauptet nicht, dass eine bestimmte Firmware einen bestimmten UUID-Suffix verwendet.
 
 Der dokumentierte ISSC-Dienst lautet `49535343-fe7d-4ae5-8fa9-9fafd205e455`, Notify `49535343-1e4d-4bd9-ba61-23c647249616`, Write `49535343-aca3-481c-91ec-d85e28a60318`. Bei anderen unterstützten Diensten werden Characteristics anhand ihrer Eigenschaften gewählt. GAP Device Name wird zusätzlich gelesen, wenn verfügbar. Die Browserauswahl zeigt nur Gerätenamen, die mit `TD` beginnen; vier Groß-/Kleinschreibungsvarianten bilden den case-insensitiven Präfix ab, der restliche Name bleibt beliebig. Geräte ohne Namen erscheinen dadurch nicht in dieser Auswahl. Der Nutzer wählt seinen eigenen Teverun; anschließend werden UART-Dienst und Protokollframes geprüft. Die angefragten `optionalServices` erteilen Servicezugriff, filtern aber keine Geräte. Die Auswahl erfordert eine ausdrückliche Nutzeraktion.
 
@@ -34,15 +34,22 @@ Der Webdecoder unterstützt ausschließlich vollständige, CRC-geprüfte 20-Byte
 
 | RX-Typ | Beobachtungen |
 | --- | --- |
+| 41 | Batteriecode/Packkennung als ASCII |
 | 42 | Serien-/Rahmennummer als ASCII in Bytes 2–18 |
 | 43 | Software 2–4 und Hardware 6–8 als dezimale Version |
-| 52 | Spannung BE16(2)/10; SOC Byte 8; Temperaturen Bytes 10–18 minus 40; Strom BE16(6)/10 minus 1000 |
-| 53 | Zellzahl Byte 14; Ladezustandsbit laut vorhandener App in Byte 5 |
+| 44/45 | Display-, Batterie-, Licht- und Motorcontroller-Versionen |
+| 52 | Spannung BE16(2)/10; optional Polspannung BE16(4)/10, SOC Byte 8, SOH Byte 9, Temperaturen 10–16 minus 40, explizite Min-/Max-Temperatur 17/18, Strom BE16(6)/10 minus 1000 |
+| 53 | Zellzahl Byte 14; Ladezustands-/MOS-/Balancing-Rohfelder, Kapazität und Ladezähler (ältere App: 32-Bit Bytes 10–13) je Firmware |
 | 51/55/56 | Je acht Zellspannungen als BE16 ab Byte 2; Anzeige erst bei vollständiger plausibler Zellmenge |
-| 71 | Aktives Profil Byte 3; Radgröße Byte 6/10; Profilnibbles Bytes 8/9; Limit Byte 10; Globallimit Byte 11; Front-/Heckstromwerte 12/13; Nennspannung Byte 15 |
-| 72 | Motorflags und Messperiode in Bytes 15/16 |
+| 54 | 17 Fehler-/Schweregradbytes plus Ladestatus in Byte 17; die Website zeigt Rohbytes und eine dokumentierte Warnheuristik, keine erfundenen Fehlernamen |
+| 71 | Aktives Profil Byte 3; Kontrollbits (Cruise/ABS/Startmodus), Polpaare Byte 5, Radgröße Byte 6/10, Schutztemperatur Byte 7; Profilnibbles Bytes 8/9; Limit Byte 10; Globallimit Byte 11; Front-/Heckstromwerte 12/13; Unterspannungszuordnung Byte 14, Nennspannung Byte 15; Systemflags in Byte 17 |
+| 72 | Motorflags, Front-/Heckstrom, rohe Motortemperaturen und Messperiode in Bytes 15/16 |
+| 73 | Je nach Firmware Fahrstatistik (Durchschnitt/Maximum/Trip/Odometer/Energierückgewinnung) oder Custom-Key-Rohwert in Byte 17; die Website kennzeichnet diese Varianten und bewahrt das Rohpaket |
+| 4D/7A | Zusätzliche Tetra-Zusatzachsenfelder, wenn solche Frames tatsächlich eintreffen |
 
 Die Geschwindigkeit wird anhand der Formel der bereitgestellten Legacy-App aus Messperiode und beobachteter Radgröße geschätzt. Nicht plausible Perioden, fehlende Radgröße und Sentinelwerte bleiben unbekannt. Unbekannte Geschwindigkeit wird nicht als Stillstand interpretiert. Bedeutung und Einheiten von Limit- und Stromregistern können je Firmware variieren; der Editor benennt Limitwerte deshalb als Rohwerte. Eine neue Firmwarevariante benötigt reale Dumps und einen Abgleich.
+
+Die Website decodiert diese festen Statusmeldungen jetzt zusätzlich in Batterie-, Motor-, Versions- und Fahrstatistikfeldern. Fehlende Meldungen bleiben als „—“ sichtbar; unbekannte Bytes werden im Paketinspektor vollständig weitergeführt. Die 0x73-Daten sind absichtlich als Variantenfeld behandelt: Der lokale native Client nutzt Byte 17 als Custom-Key, während der öffentliche Legacy-Parser dieselbe Meldung als Statistik liest. Ohne konkreten Dump wird keine der beiden Bedeutungen als universell behauptet.
 
 ## Einstellungsschreiben
 
