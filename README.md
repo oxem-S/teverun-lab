@@ -35,4 +35,4 @@ The protocol implementation is an independent implementation based on the user-p
 
 ## Deployment
 
-GitHub Actions builds the Vite app and publishes `dist/` to GitHub Pages on every push to `main`. The deployed path is `https://oxem-s.github.io/teverun-lab/`.
+GitHub Pages serves the generated site from the `gh-pages` branch. Run `npm run deploy` to test, build and publish the generated files using your existing Git credentials. The source branch is managed separately with normal Git commits and pushes. The deployed path is `https://oxem-s.github.io/teverun-lab/`.
