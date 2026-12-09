@@ -24,6 +24,8 @@ export class TeverunBluetooth {
   private device?: BluetoothDevice;
   private notify?: BluetoothRemoteGATTCharacteristic;
   private write?: BluetoothRemoteGATTCharacteristic;
+  private notificationListener?: EventListener;
+  private disconnectListener?: EventListener;
   private keepAlive?: ReturnType<typeof setInterval>;
   private writeChain: Promise<void> = Promise.resolve();
   private frames: CaptureFrame[] = [];
@@ -62,54 +64,75 @@ export class TeverunBluetooth {
       });
       if (session !== this.session) return;
       this.device = device;
-      device.addEventListener('gattserverdisconnected', () => {
-        if (session !== this.session) return;
-        this.ready = false; this.auth = false; this.snapshotComplete = false;
-        this.clearKeepAlive(); this.callback.onStatus('Verbindung getrennt');
-      });
       if (!device.gatt) throw new Error('Gerät stellt keinen GATT-Server bereit');
       this.callback.onStatus('Controller wird verbunden …');
-      const server = await device.gatt.connect();
+      const server = await this.connectServer(device.gatt, session);
+      if (!server || session !== this.session) return;
+      // While connect is pending, a delayed disconnect still belongs to the old
+      // link. Start observing disconnects only once this attempt owns a link.
+      this.disconnectListener = () => {
+        // A queued disconnect from the previous link may arrive after the same
+        // BluetoothDevice has reconnected. Only tear down a genuinely lost link.
+        if (session !== this.session || device.gatt?.connected) return;
+        this.disconnect(false);
+        this.callback.onStatus('Verbindung getrennt');
+      };
+      device.addEventListener('gattserverdisconnected', this.disconnectListener);
+      if (!server.connected) throw new Error('Bluetooth-Verbindung wurde während des Aufbaus getrennt');
       const services = await server.getPrimaryServices();
       if (session !== this.session) return;
       const service = services.find(item => /^(495353|0000ff)/i.test(item.uuid)) ?? services.find(item => item.uuid.toLowerCase().includes('0003cdd0'));
       if (!service) throw new Error('Kein unterstützter Teverun-UART-Dienst gefunden');
       const chars = await service.getCharacteristics();
-      if (service.uuid.toLowerCase().startsWith('495353')) {
-        this.notify = chars.find(item => item.uuid.toLowerCase() === ISSC_NOTIFY);
-        this.write = chars.find(item => item.uuid.toLowerCase() === ISSC_WRITE);
-      } else {
-        this.notify = chars.find(item => item.properties.notify);
-        this.write = chars.find(item => item.properties.write) ?? chars.find(item => item.properties.writeWithoutResponse);
-      }
-      if (!this.notify || !this.write) throw new Error('Notify- oder Write-Characteristic fehlt');
-      this.notify.addEventListener('characteristicvaluechanged', event => {
-        if (session !== this.session) return;
-        const value = (event.target as BluetoothRemoteGATTCharacteristic).value;
-        if (value) this.receive(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-      });
-      await this.notify.startNotifications();
       if (session !== this.session) return;
-      this.ready = true;
+      let notify: BluetoothRemoteGATTCharacteristic | undefined;
+      let write: BluetoothRemoteGATTCharacteristic | undefined;
+      if (service.uuid.toLowerCase().startsWith('495353')) {
+        notify = chars.find(item => item.uuid.toLowerCase() === ISSC_NOTIFY);
+        write = chars.find(item => item.uuid.toLowerCase() === ISSC_WRITE);
+      } else {
+        notify = chars.find(item => item.properties.notify);
+        write = chars.find(item => item.properties.write) ?? chars.find(item => item.properties.writeWithoutResponse);
+      }
+      if (!notify || !write) throw new Error('Notify- oder Write-Characteristic fehlt');
       let name = device.name ?? '';
       try {
         const gap = await server.getPrimaryService('generic_access');
+        if (session !== this.session) return;
         const nameChar = await gap.getCharacteristic('gap.device_name');
+        if (session !== this.session) return;
         const value = await nameChar.readValue();
         const gapName = new TextDecoder().decode(value).replace(/\0/g, '').trim();
         if (gapName) name = gapName;
       } catch { /* GAP access is optional. */ }
-      if (session !== this.session || !this.connected) return;
+      if (session !== this.session || !server.connected) return;
+      // Finish GATT discovery/name reads before notifications can trigger auth
+      // writes. Old characteristic objects are never reused across sessions.
+      this.notify = notify; this.write = write;
+      this.notificationListener = event => {
+        if (session !== this.session) return;
+        const value = (event.target as BluetoothRemoteGATTCharacteristic).value;
+        if (value) this.receive(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+      };
+      notify.addEventListener('characteristicvaluechanged', this.notificationListener);
+      await notify.startNotifications();
+      if (session !== this.session || !server.connected) return;
+      this.ready = true;
       this.identityName = name;
       this.callback.onDevice({ name: name || 'Teverun', id: device.id, services: services.map(item => item.uuid), ...this.modelEvidence(name) });
       this.callback.onStatus('Verbunden; Protokoll-Anmeldung läuft …');
+      this.receive(new Uint8Array(0)); // Process any notification delivered while subscribing.
       await this.enqueue(buildGreeting(0));
       await this.enqueue(buildReadRequest(1));
+      if (session !== this.session || !this.connected) return;
       this.keepAlive = setInterval(() => {
-        if (this.connected && !this.writingSettings) void this.enqueue(buildGreeting(0)).catch(error => this.callback.onError(errorMessage(error)));
+        if (session === this.session && this.connected && !this.writingSettings) void this.enqueue(buildGreeting(0)).catch(error => {
+          if (session === this.session) this.callback.onError(errorMessage(error));
+        });
       }, 6500);
     } catch (error) {
-      if (session === this.session) { this.disconnect(false); this.callback.onError(errorMessage(error)); }
+      if (session !== this.session) return;
+      this.disconnect(false); this.callback.onError(errorMessage(error));
       throw error;
     }
   }
@@ -118,8 +141,11 @@ export class TeverunBluetooth {
     this.session++; this.clearKeepAlive(); this.auth = false; this.ready = false;
     this.snapshotComplete = false; this.snapshotAt = 0; this.latest.clear(); this.frames = [];
     this.incoming = new Uint8Array(0); this.writingSettings = false; this.writeChain = Promise.resolve();
-    this.identityName = '';
-    try { this.device?.gatt?.disconnect(); } catch { /* device may already be gone */ }
+    this.identityName = ''; this.fault = undefined;
+    if (this.notificationListener) this.notify?.removeEventListener('characteristicvaluechanged', this.notificationListener);
+    if (this.disconnectListener) this.device?.removeEventListener('gattserverdisconnected', this.disconnectListener);
+    this.notificationListener = undefined; this.disconnectListener = undefined;
+    try { this.device?.gatt?.disconnect(); } catch { /* also cancel an in-flight connect */ }
     this.device = undefined; this.notify = undefined; this.write = undefined;
     if (announce) this.callback.onStatus('Getrennt');
   }
@@ -165,11 +191,12 @@ export class TeverunBluetooth {
         await pause(160);
       }
       this.snapshotComplete = false; throw new Error('Änderung nicht bestätigt. Keine weiteren Schreibversuche.');
-    } finally { this.writingSettings = false; }
+    } finally { if (session === this.session) this.writingSettings = false; }
   }
 
   private receive(chunk: Uint8Array): void {
     const combined = new Uint8Array(this.incoming.length + chunk.length); combined.set(this.incoming); combined.set(chunk, this.incoming.length); this.incoming = combined;
+    if (!this.ready) return;
     while (this.incoming.length >= 20) {
       const sync = this.incoming.indexOf(0x55); if (sync < 0) { this.incoming = new Uint8Array(0); break; }
       if (sync) this.incoming = this.incoming.slice(sync); if (this.incoming.length < 20) break;
@@ -177,9 +204,9 @@ export class TeverunBluetooth {
       const frame: CaptureFrame = { hex: bytesToHex(bytes), capturedAt: Date.now(), direction: 'rx', type: bytes[1].toString(16).padStart(2, '0') }; this.record(frame);
       if (!validFrame(bytes)) continue; this.latest.set(bytes[1], { bytes, capturedAt: frame.capturedAt });
       if (bytes[1] === 0x81) {
-        if (bytes[2] === 1) { this.auth = true; this.callback.onStatus('Anmeldung vom Controller bestätigt'); void this.enqueue(buildReadRequest(2)).catch(error => this.callback.onError(errorMessage(error))); }
-        else if (bytes[2] === 2) { this.auth = false; this.snapshotComplete = false; void this.enqueue(buildGreeting(0)).catch(error => this.callback.onError(errorMessage(error))); }
-        else { const response = challengeResponse(bytes); if (response) void this.enqueue(response).catch(error => this.callback.onError(errorMessage(error))); }
+        if (bytes[2] === 1) { this.auth = true; this.callback.onStatus('Anmeldung vom Controller bestätigt'); this.sendHandshake(buildReadRequest(2)); }
+        else if (bytes[2] === 2) { this.auth = false; this.snapshotComplete = false; this.sendHandshake(buildGreeting(0)); }
+        else { const response = challengeResponse(bytes); if (response) this.sendHandshake(response); }
       }
     }
     if (this.incoming.length > 4096) this.incoming = new Uint8Array(0);
@@ -214,12 +241,37 @@ export class TeverunBluetooth {
   }
   private record(frame: CaptureFrame): void { this.frames.push(frame); if (this.frames.length > 4096) this.frames.shift(); this.callback.onFrame(frame); }
   private failConnection(message: string): void {
-    this.fault = message; this.session++; this.clearKeepAlive();
-    this.ready = false; this.auth = false; this.snapshotComplete = false; this.writingSettings = false;
-    this.incoming = new Uint8Array(0);
-    try { this.device?.gatt?.disconnect(); } catch { /* a failed GATT link may already be disconnected */ }
-    this.device = undefined; this.notify = undefined; this.write = undefined;
+    this.disconnect(false); this.fault = message;
     this.callback.onStatus(`${message}. Verbindung beendet; bitte neu verbinden.`);
+  }
+  private async connectServer(gatt: BluetoothRemoteGATTServer, session: number): Promise<BluetoothRemoteGATTServer | undefined> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (session !== this.session) return;
+      try {
+        const server = await gatt.connect();
+        if (session !== this.session) {
+          // Some adapters finish connecting despite a cancellation. Release only
+          // an unowned link; a newer attempt may already use the same server.
+          if (this.device?.gatt !== gatt) server.disconnect();
+          return;
+        }
+        return server;
+      }
+      catch (error) {
+        if (session !== this.session) return;
+        // The OS/BLE adapter may still be releasing the previous connection.
+        // Retry only transport setup, never a settings write or denied permission.
+        if (!(error instanceof DOMException) || !['NetworkError', 'InvalidStateError'].includes(error.name) || attempt === 2) throw error;
+        this.callback.onStatus('Bluetooth-Verbindung wird erneut aufgebaut …');
+        await pause(300 * (attempt + 1));
+      }
+    }
+  }
+  private sendHandshake(bytes: Uint8Array): void {
+    const session = this.session;
+    void this.enqueue(bytes).catch(error => {
+      if (session === this.session) this.callback.onError(errorMessage(error));
+    });
   }
   private requireConnection(): void {
     if (this.fault) throw new Error(`${this.fault}. Bitte neu verbinden.`);

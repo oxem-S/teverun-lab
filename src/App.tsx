@@ -346,6 +346,9 @@ export default function App() {
       setFrames([]);
       setDevice(undefined);
       setHistory([]);
+      setLastRx(0);
+      setStationaryConfirmed(false);
+      setConfirm(false);
       return;
     }
     setConnecting(true);
@@ -354,6 +357,10 @@ export default function App() {
     setFrames([]);
     setDevice(undefined);
     setHistory([]);
+    setLastRx(0);
+    setNotice("");
+    setStationaryConfirmed(false);
+    setConfirm(false);
     try {
       await bt.current?.connect();
       setConnected(bt.current?.connected ?? false);

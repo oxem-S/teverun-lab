@@ -54,11 +54,12 @@ function fixture(name = 'Unnamed UART', gapName?: string) {
   const requestDevice = vi.fn(async (_options: RequestDeviceOptions) => device);
   vi.stubGlobal('navigator', { bluetooth: { requestDevice } });
   const onDevice = vi.fn();
+  const onError = vi.fn();
   const bluetooth = new TeverunBluetooth({
     onFrame: frame => captures.push(frame), onStatus: status => statuses.push(status),
-    onDevice, onError: vi.fn(),
+    onDevice, onError,
   });
-  return { bluetooth, notify, server, write, writes, captures, statuses, requestDevice, onDevice,
+  return { bluetooth, device, service, notify, server, write, writes, captures, statuses, requestDevice, onDevice, onError,
     setWrite: (handler: typeof onWrite) => { onWrite = handler; } };
 }
 
@@ -109,6 +110,202 @@ describe('Web Bluetooth connection and transaction boundaries', () => {
     rig.notify.emit(bytes);
     expect(rig.bluetooth.telemetry).toMatchObject({ gear: 4, displayGear: 3, gearMapping: 'ekfv-offset' });
     expect(rig.bluetooth.telemetry.profiles?.[0]).toMatchObject({ gear: 4, displayGear: 3 });
+  });
+
+  it('starts each connection to the same scooter with fresh data and detached old listeners', async () => {
+    const rig = fixture();
+    const removeNotify = vi.spyOn(rig.notify, 'removeEventListener');
+    const removeDisconnect = vi.spyOn(rig.device, 'removeEventListener');
+    for (let cycle = 0; cycle < 3; cycle++) {
+      await rig.bluetooth.connect();
+      expect(rig.bluetooth.authenticated).toBe(false);
+      expect(rig.bluetooth.capture.filter(frame => frame.direction === 'rx')).toHaveLength(0);
+      rig.notify.emit(received(0x81, { 2: 1 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rig.bluetooth.authenticated).toBe(true);
+      rig.bluetooth.disconnect();
+      expect(rig.bluetooth.capture).toHaveLength(0);
+      expect(rig.bluetooth.authenticated).toBe(false);
+      expect(removeNotify).toHaveBeenCalledTimes(cycle + 1);
+      expect(removeDisconnect).toHaveBeenCalledTimes(cycle + 1);
+    }
+    expect(rig.writes).toHaveLength(9); // Greeting, identity request and one auth-triggered config request per session.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ignores a delayed old disconnect event when the same scooter has already reconnected', async () => {
+    const rig = fixture();
+    await rig.bluetooth.connect();
+    rig.server.disconnect.mockImplementation(() => { rig.server.connected = false; });
+    rig.bluetooth.disconnect();
+    await rig.bluetooth.connect();
+    rig.device.dispatchEvent(new Event('gattserverdisconnected'));
+    expect(rig.server.connected).toBe(true);
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.statuses.at(-1)).toBe('Verbunden; Protokoll-Anmeldung läuft …');
+    rig.notify.emit(received(0x81, { 2: 1 }));
+    expect(rig.bluetooth.authenticated).toBe(true);
+  });
+
+  it('invalidates all old notifications and captured state on a remote disconnect', async () => {
+    const rig = fixture();
+    await rig.bluetooth.connect();
+    rig.notify.emit(received(0x42, { 2: 65 }));
+    rig.server.disconnect();
+    const statusCount = rig.statuses.length;
+    rig.notify.emit(received(0x81, { 2: 1 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rig.bluetooth.authenticated).toBe(false);
+    expect(rig.bluetooth.capture).toHaveLength(0);
+    expect(rig.statuses).toHaveLength(statusCount);
+    expect(rig.onError).not.toHaveBeenCalled();
+    expect(rig.writes).toHaveLength(2);
+    await rig.bluetooth.connect();
+    expect(rig.bluetooth.connected).toBe(true);
+  });
+
+  it('ignores an old disconnect event while reconnecting to the same scooter', async () => {
+    const rig = fixture();
+    await rig.bluetooth.connect();
+    rig.server.disconnect.mockImplementation(() => { rig.server.connected = false; });
+    rig.bluetooth.disconnect();
+    let finishConnect: (() => void) | undefined;
+    rig.server.connect.mockImplementationOnce(() => new Promise(resolve => {
+      finishConnect = () => { rig.server.connected = true; resolve(rig.server); };
+    }));
+    const connecting = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    rig.device.dispatchEvent(new Event('gattserverdisconnected'));
+    finishConnect?.();
+    await connecting;
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.onDevice).toHaveBeenCalledTimes(2);
+    expect(rig.onError).not.toHaveBeenCalled();
+  });
+
+  it('never reports an old auth write failure into a new connection', async () => {
+    const rig = fixture();
+    await rig.bluetooth.connect();
+    let failOldWrite: ((error: Error) => void) | undefined;
+    rig.setWrite(() => new Promise<void>((_resolve, reject) => { failOldWrite = reject; }));
+    rig.notify.emit(received(0x81, { 2: 1 }));
+    await vi.advanceTimersByTimeAsync(0);
+    rig.bluetooth.disconnect();
+    rig.setWrite(() => undefined);
+    await rig.bluetooth.connect();
+    failOldWrite?.(new Error('Old GATT link failed'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.bluetooth.authenticated).toBe(false);
+    expect(rig.onError).not.toHaveBeenCalled();
+  });
+
+  it('never lets an old characteristic discovery overwrite a replacement connection', async () => {
+    const old = fixture('old scooter');
+    let finishDiscovery: ((chars: unknown[]) => void) | undefined;
+    old.service.getCharacteristics.mockImplementationOnce(() => new Promise(resolve => {
+      finishDiscovery = resolve as (chars: unknown[]) => void;
+    }));
+    const first = old.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(old.service.getCharacteristics).toHaveBeenCalledOnce();
+    old.bluetooth.disconnect();
+    const next = fixture('new scooter');
+    await old.bluetooth.connect();
+    finishDiscovery?.([old.notify, old.write]);
+    await first;
+    next.notify.emit(received(0x81, { 2: 1 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(old.notify.startNotifications).not.toHaveBeenCalled();
+    expect(old.writes).toHaveLength(0);
+    expect(next.writes).toHaveLength(3);
+    expect(old.bluetooth.connected).toBe(true);
+    expect(old.bluetooth.authenticated).toBe(true);
+    expect(old.onDevice).toHaveBeenCalledTimes(1);
+    expect(old.onDevice.mock.calls[0]![0]).toMatchObject({ name: 'new scooter' });
+  });
+
+  it('retries a transient GATT reconnect failure without reusing old characteristics', async () => {
+    const rig = fixture();
+    await rig.bluetooth.connect();
+    rig.bluetooth.disconnect();
+    rig.server.connect.mockRejectedValueOnce(new DOMException('GATT connection not ready', 'NetworkError'));
+    const reconnect = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(1000);
+    await reconnect;
+    expect(rig.bluetooth.connected).toBe(true);
+    expect(rig.server.connect).toHaveBeenCalledTimes(3);
+    expect(rig.service.getCharacteristics).toHaveBeenCalledTimes(2);
+    expect(rig.requestDevice).toHaveBeenCalledTimes(2);
+    expect(rig.onError).not.toHaveBeenCalled();
+  });
+
+  it('cancels reconnect retries when the session is disconnected', async () => {
+    const rig = fixture();
+    rig.server.connect.mockRejectedValueOnce(new DOMException('Adapter busy', 'NetworkError'));
+    const connecting = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    rig.bluetooth.disconnect();
+    await vi.advanceTimersByTimeAsync(1000);
+    await connecting;
+    expect(rig.server.connect).toHaveBeenCalledOnce();
+    expect(rig.bluetooth.connected).toBe(false);
+    expect(rig.service.getCharacteristics).not.toHaveBeenCalled();
+    expect(rig.onError).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('closes an unowned GATT link that finishes connecting after cancellation', async () => {
+    const rig = fixture();
+    let finishConnect: (() => void) | undefined;
+    rig.server.connect.mockImplementationOnce(() => new Promise(resolve => {
+      finishConnect = () => { rig.server.connected = true; resolve(rig.server); };
+    }));
+    const connecting = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    rig.bluetooth.disconnect();
+    expect(rig.server.disconnect).toHaveBeenCalledOnce();
+    finishConnect?.();
+    await connecting;
+    expect(rig.server.connected).toBe(false);
+    expect(rig.bluetooth.connected).toBe(false);
+    expect(rig.server.disconnect).toHaveBeenCalledTimes(2);
+    expect(rig.onDevice).not.toHaveBeenCalled();
+  });
+
+  it('does not retry denied permission or retry a transient connection forever', async () => {
+    const denied = fixture();
+    denied.server.connect.mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+    await expect(denied.bluetooth.connect()).rejects.toThrow('Permission denied');
+    expect(denied.server.connect).toHaveBeenCalledOnce();
+    const busy = fixture();
+    busy.server.connect.mockRejectedValue(new DOMException('Adapter busy', 'NetworkError'));
+    const connecting = busy.bluetooth.connect().catch(error => error as Error);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await connecting).toMatchObject({ name: 'NetworkError' });
+    expect(busy.server.connect).toHaveBeenCalledTimes(3);
+    expect(busy.bluetooth.connected).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('waits for notifications to be enabled before answering an early auth challenge', async () => {
+    const rig = fixture();
+    let finishNotifications: (() => void) | undefined;
+    rig.notify.startNotifications.mockImplementationOnce(() => new Promise(resolve => {
+      finishNotifications = () => resolve(rig.notify);
+    }));
+    const connecting = rig.bluetooth.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    rig.notify.emit(received(0x81, { 2: 0, 3: 0, 4: 42 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rig.writes).toHaveLength(0);
+    expect(rig.onError).not.toHaveBeenCalled();
+    finishNotifications?.();
+    await connecting;
+    expect(rig.writes).toHaveLength(3);
+    expect(rig.writes[0]![3]).toBe(2);
+    expect(rig.writes[0]![4]).toBe(42);
+    expect(rig.onError).not.toHaveBeenCalled();
   });
 
   it.each(['manual', 'remote'])('does not announce a device after %s disconnect during the GAP read', async kind => {
