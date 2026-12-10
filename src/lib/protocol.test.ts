@@ -49,6 +49,22 @@ describe('Teverun wire protocol', () => {
     expect(telemetry.lowVoltageThreshold).toBe(48);
   });
 
+  it('decodes the documented 0x72 ECU indicator and status bits', () => {
+    const motor = createDemoFrames().find(frame => frame.type === '72')!;
+    const bytes = hexToBytes(motor.hex);
+    bytes[11] = 0x40 | 0x20 | 0x10 | 0x01 | 0x80;
+    bytes[19] = crc8(bytes.subarray(0, 19));
+    expect(decodeTelemetry([{ ...motor, hex: bytesToHex(bytes) }])).toMatchObject({
+      turnSignalLeft: true, turnSignalRight: true, headlightOn: true,
+      cruiseActive: true, parkStatus: true,
+    });
+    bytes[11] = 0; bytes[19] = crc8(bytes.subarray(0, 19));
+    expect(decodeTelemetry([{ ...motor, hex: bytesToHex(bytes) }])).toMatchObject({
+      turnSignalLeft: false, turnSignalRight: false, headlightOn: false,
+      cruiseActive: false, parkStatus: false,
+    });
+  });
+
   it('preserves unknown settings in a partial change and verifies readback', () => {
     const source = hexToBytes(createDemoFrames().find(frame => frame.type === '71')!.hex);
     const change = buildSettingsChange(source, { speedLimit: 80 });

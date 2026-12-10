@@ -43,6 +43,9 @@ import { analyzeDump, compareDumps } from "./lib/analyzer";
 import type { DumpAnalysis } from "./lib/analyzer";
 import { inspectFirmware, patchFirmware } from "./lib/firmware";
 import type { FirmwareInspection } from "./lib/firmware";
+import { firmwarePreflight, OTA_PROTOCOL_SOURCE } from "./lib/firmwarePreflight";
+import { BleMonitorSession, monitorReportJson } from "./lib/ble-monitor";
+import type { MonitorSummary } from "./lib/ble-monitor";
 
 type View =
   | "cockpit"
@@ -291,9 +294,34 @@ export default function App() {
   const [history, setHistory] = useState<number[]>([]);
   const [lastRx, setLastRx] = useState(0);
   const [now, setNow] = useState(Date.now());
+  const [monitorActive, setMonitorActive] = useState(false);
+  const [monitorSummary, setMonitorSummary] = useState<MonitorSummary>();
+  const [monitorRevision, setMonitorRevision] = useState(0);
+  const monitorActiveRef = useRef(false);
   const uploadRef = useRef<HTMLInputElement>(null);
   const bt = useRef<TeverunBluetooth | null>(null);
+  const monitor = useRef<BleMonitorSession | null>(null);
   const telemetry = useMemo(() => decodeTelemetry(frames, device?.name), [frames, device?.name]);
+  function finishMonitor() {
+    if (!monitor.current) return;
+    const summary = monitor.current.summary();
+    monitorActiveRef.current = false;
+    setMonitorActive(false);
+    setMonitorSummary(summary);
+    setMonitorRevision((revision) => revision + 1);
+  }
+  function startMonitor() {
+    if (!connected || demo || offline) {
+      setNotice("Der BLE-Testmodus benötigt eine aktive Live-Verbindung.");
+      return;
+    }
+    monitor.current = new BleMonitorSession(Date.now(), frames, device?.name ?? "");
+    monitorActiveRef.current = true;
+    setMonitorSummary(undefined);
+    setMonitorActive(true);
+    setMonitorRevision((revision) => revision + 1);
+    setNotice("BLE-Test läuft. Bedienungen können den Scooter beeinflussen; sichere ihn gegen Wegrollen.");
+  }
   const fresh = connected && now - lastRx < 8000;
   const mode = demo
     ? "Demositzung"
@@ -309,10 +337,15 @@ export default function App() {
       onFrame: (f) => {
         setFrames((prev) => [...prev.slice(-19999), f]);
         if (f.direction === "rx") setLastRx(Date.now());
+        if (monitor.current && monitorActiveRef.current) {
+          monitor.current.add(f);
+          setMonitorRevision((revision) => revision + 1);
+        }
       },
       onStatus: (s) => {
         setStatus(s);
         setConnected(bt.current?.connected ?? false);
+        if (monitorActiveRef.current && !bt.current?.connected) finishMonitor();
       },
       onDevice: setDevice,
       onError: setNotice,
@@ -521,6 +554,24 @@ export default function App() {
   const maxCell = cells.length ? Math.max(...cells) : undefined;
   const hasTelemetry = demo || offline || fresh;
   const values = hasTelemetry ? telemetry : {};
+  const otaPreflight = firmwarePreflight(firmware?.inspection, {
+    connected,
+    fresh,
+    authenticated: bt.current?.authenticated ?? false,
+    model: device?.model,
+    software: telemetry.software,
+    hardware: telemetry.hardware,
+    speedKmh: telemetry.speedKmh,
+    batteryPercent: telemetry.batteryPercent,
+    voltage: telemetry.voltage,
+  });
+  function exportOtaPreflight() {
+    download(
+      "tev-lab-firmware-preflight.json",
+      JSON.stringify({ ...otaPreflight, generatedAt: new Date().toISOString(), deviceName: device?.name ?? "" }, null, 2),
+      "application/json",
+    );
+  }
   const pages: Record<View, { title: string; sub: string }> = {
     cockpit: {
       title: "Dein Scooter. Im Detail.",
@@ -1549,6 +1600,39 @@ export default function App() {
                   Geräteflashen ist nicht implementiert.
                 </p>
               </div>
+              <Card
+                title="Firmware-Übertragung: Vorprüfung"
+                eyebrow="OTA / SICHERHEIT"
+                action={<Badge>Übertragung gesperrt</Badge>}
+              >
+                <p className="muted">
+                  Diese Prüfung analysiert die lokal ausgewählte Datei und sichtbare Gerätedaten. Sie sendet keine Flash-Befehle. Die verlinkte Android-Referenz verwendet einen eigenen BB/CC-Bootloaderpfad; ein funktionierender nativer Ablauf belegt noch keine zuverlässige Web-Bluetooth-Übertragung oder die Kompatibilität deines Scooters.
+                </p>
+                <div style={{ display: "grid", gap: 12, marginBottom: 22 }}>
+                  {otaPreflight.checks.map((check) => (
+                    <div key={check.id} style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+                      <Badge live={check.status === "passed"}>{check.status === "passed" ? "OK" : check.status === "pending" ? "Offen" : "Gesperrt"}</Badge>
+                      <div><strong style={{ display: "block", fontSize: 11, color: "#536346", marginBottom: 4 }}>{check.label}</strong><span className="muted small">{check.detail}</span></div>
+                    </div>
+                  ))}
+                </div>
+                {firmware?.inspection.metadata && (
+                  <p className="muted small">
+                    Image: {firmware.inspection.metadata.payloadBytes.toLocaleString("de-DE")} Byte · Ziel {`0x${firmware.inspection.metadata.target.toString(16).toUpperCase()}`} · Produkt {`0x${firmware.inspection.metadata.product.toString(16).toUpperCase()}`} · CRC16 {firmware.inspection.metadata.crc16}
+                  </p>
+                )}
+                <div className="button-row">
+                  <button className="button" onClick={exportOtaPreflight}>
+                    <Download size={15} /> Vorprüfung exportieren
+                  </button>
+                  <a className="button" href={OTA_PROTOCOL_SOURCE} target="_blank" rel="noreferrer">
+                    <Github size={15} /> OTA-Quellcode prüfen
+                  </a>
+                </div>
+                <p className="patch-report">
+                  <ShieldCheck size={17} /> Flash bleibt deaktiviert: Ziel-/Hardwarezuordnung, fortlaufendes Standstill- und Energie-Gating, Abbruchwiederherstellung sowie erfolgreiche Rückprüfung sind für die Web-App nicht belastbar bestätigt.
+                </p>
+              </Card>
               <Card title="Firmware auswählen" eyebrow="OFFLINE / HEX">
                 <p className="muted">
                   Die Erkennung prüft den vollständigen Nutzdaten-Hash und die
@@ -1680,6 +1764,73 @@ export default function App() {
                 </div>
               </div>
               <div className="two-columns">
+                <Card
+                  title="BLE-Testmodus"
+                  eyebrow={monitorActive ? "TEST LÄUFT" : monitorSummary ? "TEST BEENDET" : "BEDIENSTATUS BEOBACHTEN"}
+                  action={
+                    monitorActive ? (
+                      <button className="button dark" onClick={finishMonitor}>
+                        Test beenden
+                      </button>
+                    ) : (
+                      <button className="button dark" disabled={!connected || demo || offline} onClick={startMonitor}>
+                        <FlaskConical size={16} /> Test starten
+                      </button>
+                    )
+                  }
+                >
+                  <div data-revision={monitorRevision}>
+                    <p className="muted small">
+                      {monitorActive
+                        ? "Eingehende BLE-Frames werden live verglichen. Nutze Bedienelemente nur im sicheren Stand."
+                        : "Startet eine zusätzliche Aufzeichnung der BLE-Änderungen. Das ist passiv und sendet keine Testbefehle."}
+                    </p>
+                    <p className="muted small">
+                      Blinker- und Lichtwerte werden als Controllerstatus angezeigt. Ein Statuswechsel beweist keinen physischen Tastendruck; Rohbyteänderungen ohne bekannte Zuordnung bleiben ausdrücklich unbestätigt.
+                    </p>
+                    {(monitorActive || monitorSummary) && (() => {
+                      const report = monitorActive && monitor.current ? monitor.current.summary() : monitorSummary!;
+                      const events = report.events.slice(-100).reverse();
+                      return (
+                        <>
+                          <div className="data-list">
+                            <dt>Dauer</dt><dd>{Math.floor(report.durationMs / 1000)} s</dd>
+                            <dt>Frames RX / TX</dt><dd>{report.rxCount} / {report.txCount}</dd>
+                            <dt>Gültige RX-Frames</dt><dd>{report.validRxCount}</dd>
+                            <dt>Erkannte Statusänderungen</dt><dd>{report.telemetryChanges}</dd>
+                            <dt>Unzugeordnete Rohdeltas</dt><dd>{report.rawChanges}</dd>
+                          </div>
+                          <div className="button-row">
+                            <button className="button" disabled={monitorActive || !monitorSummary} onClick={() => download(`tev-lab-ble-test-${Date.now()}.json`, monitorReportJson(monitorSummary!, monitor.current?.deviceName ?? device?.name ?? "", monitor.current?.frames ?? []))}>
+                              <Download size={15} /> Testbericht exportieren
+                            </button>
+                          </div>
+                          {events.length ? (
+                            <div className="packet-table">
+                              <table>
+                                <thead><tr><th>Zeit</th><th>Erkennung</th><th>Änderung</th><th>Quelle</th></tr></thead>
+                                <tbody>{events.map((event, index) => (
+                                  <tr key={`${event.at}-${index}`}>
+                                    <td>{new Date(event.at).toLocaleTimeString("de-DE")}</td>
+                                    <td>{event.kind === "telemetry-change" ? event.label : `Rohdaten Typ ${event.type}`}</td>
+                                    <td>{event.kind === "telemetry-change"
+                                      ? `${String(event.before)} → ${String(event.after)}`
+                                      : `${event.changedOffsets.length} Byte(s): ${event.changedOffsets.join(", ")}`}</td>
+                                    <td>{event.kind === "telemetry-change"
+                                      ? `RX 0x${event.sourceType ?? "??"}`
+                                      : `${event.interpretation} · ${event.before} → ${event.after}`}</td>
+                                  </tr>
+                                ))}</tbody>
+                              </table>
+                            </div>
+                          ) : (
+                            <p className="muted">Noch keine Änderungen erkannt.</p>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </Card>
                 <Card title="Geräteidentität" eyebrow="BEOBACHTETE DATEN">
                   <dl className="data-list">
                     <dt>Bluetooth-Name</dt>

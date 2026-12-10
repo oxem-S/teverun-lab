@@ -12,6 +12,8 @@ export interface FirmwareOption {
 
 export interface FirmwareInspection {
   supported: boolean;
+  /** Successful HEX parsing and payload/trailer CRC verification; not compatibility. */
+  formatValid: boolean;
   profile?: string;
   version?: string;
   base?: number;
@@ -19,6 +21,14 @@ export interface FirmwareInspection {
   payloadSha256?: string;
   reason: string;
   options: FirmwareOption[];
+  metadata?: {
+    payloadBytes: number;
+    endAddress: number;
+    target: number;
+    product: number;
+    crc16: string;
+    entryPoint?: number;
+  };
 }
 
 export interface FirmwareChange {
@@ -96,32 +106,38 @@ const blinkerOption: FirmwareOption = {
 
 export async function inspectFirmware(bytes: Uint8Array, _name: string): Promise<FirmwareInspection> {
   if (bytes.length > MAX_FILE_BYTES) {
-    return { supported: false, sha256: "", reason: "Datei überschreitet 32 MiB; nicht verarbeitet.", options: [] };
+    return { supported: false, formatValid: false, sha256: "", reason: "Datei überschreitet 32 MiB; nicht verarbeitet.", options: [] };
   }
   const fileHash = await sha256(bytes);
   if (bytes.length === 0 || bytes.length > MAX_FILE_BYTES) {
-    return { supported: false, sha256: fileHash, reason: "Datei ist leer oder überschreitet 32 MiB.", options: [] };
+    return { supported: false, formatValid: false, sha256: fileHash, reason: "Datei ist leer oder überschreitet 32 MiB.", options: [] };
   }
   let image: VendorImage;
   try {
     image = parseVendorHex(bytes);
   } catch (error) {
-    return { supported: false, sha256: fileHash, reason: error instanceof Error ? error.message : "Dateiformat nicht lesbar.", options: [] };
+    return { supported: false, formatValid: false, sha256: fileHash, reason: error instanceof Error ? error.message : "Dateiformat nicht lesbar.", options: [] };
   }
   const payloadHash = await sha256(image.data);
+  const metadata = {
+    payloadBytes: image.data.length, endAddress: image.base + image.data.length - 1,
+    target: image.target, product: image.product,
+    crc16: crc16Modbus(image.data).toString(16).padStart(4, "0").toUpperCase(),
+    ...(image.entryPoint === undefined ? {} : { entryPoint: image.entryPoint }),
+  };
   const profile = profiles.find((candidate) => candidate.version === image.version &&
     candidate.size === image.data.length && candidate.sha256 === payloadHash &&
     image.base === APPLICATION_BASE && allSitesMatch(image, candidate));
   if (!profile) {
     return {
-      supported: false, sha256: fileHash, payloadSha256: payloadHash,
+      supported: false, formatValid: true, metadata, sha256: fileHash, payloadSha256: payloadHash,
       version: image.version, base: image.base,
       reason: "Firmware ist syntaktisch gültig, aber passt nicht exakt zu einem geprüften Originalprofil. Veränderte und unbekannte Abbilder bleiben unangetastet.",
       options: [],
     };
   }
   return {
-    supported: true, profile: profile.id, version: image.version, base: image.base,
+    supported: true, formatValid: true, metadata, profile: profile.id, version: image.version, base: image.base,
     sha256: fileHash, payloadSha256: payloadHash,
     reason: "Vollständiger Payload-Hash, Version, Basisadresse und geprüfte Patchbytes stimmen mit dem Profil überein. Dies bestätigt keine Gerätekompatibilität.",
     options: [speedOption, ...(profile.blinkerSite ? [blinkerOption] : [])],

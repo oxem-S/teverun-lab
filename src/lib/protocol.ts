@@ -26,6 +26,12 @@ export interface Telemetry {
   rearControllerVersion?: string;
   rearEnabled?: boolean;
   dualMotor?: boolean;
+  /** Runtime ECU status flags from 55 72 byte 11; status is not proof of a physical button press. */
+  turnSignalLeft?: boolean;
+  turnSignalRight?: boolean;
+  headlightOn?: boolean;
+  cruiseActive?: boolean;
+  parkStatus?: boolean;
   frontMotorCurrentA?: number;
   rearMotorCurrentA?: number;
   frontMotorTemperature?: number;
@@ -393,7 +399,14 @@ export function decodeTelemetry(frames: CaptureFrame[], identityName = ''): Tele
   const motor = latest.get(0x72);
   if (motor) {
     if (motor[3] !== 255) result.dualMotor = Boolean(motor[3] & 8);
-    if (motor[11] !== 255) result.rearEnabled = Boolean(motor[11] & 8);
+    if (motor[11] !== 255) {
+      result.rearEnabled = Boolean(motor[11] & 8);
+      result.turnSignalLeft = Boolean(motor[11] & 0x40);
+      result.turnSignalRight = Boolean(motor[11] & 0x20);
+      result.headlightOn = Boolean(motor[11] & 0x10);
+      result.cruiseActive = Boolean(motor[11] & 0x01);
+      result.parkStatus = Boolean(motor[11] & 0x80);
+    }
     if (be16(motor, 4) !== 65535) result.frontMotorCurrentA = be16(motor, 4) / 10;
     if (be16(motor, 12) !== 65535) result.rearMotorCurrentA = be16(motor, 12) / 10;
     if (motor[9] > 0 && motor[9] < 166) result.frontMotorTemperature = motor[9];
